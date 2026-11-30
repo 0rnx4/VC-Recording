@@ -1,7 +1,7 @@
 {
   "name": "discord-vc-recorder",
   "version": "1.2.0",
-  "description": "Maximum feature Discord VC continuous recorder (selfbot)",
+  "description": "High-performance Discord VC continuous recorder (selfbot)",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
