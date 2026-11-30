@@ -1,0 +1,17 @@
+{
+  "name": "discord-vc-recorder",
+  "version": "1.0.0",
+  "description": "High-performance Discord VC continuous recorder (selfbot) with webhook delivery",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20.18.0"
+  },
+  "dependencies": {
+    "discord.js-selfbot-v13": "^3.7.1",
+    "form-data": "^4.0.0",
+    "axios": "^1.7.0"
+  }
+}
