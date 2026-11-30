@@ -241,16 +241,21 @@ async function convertPcmToWav(pcm, base, segLimit) {
     }
   };
   let leftover = Buffer.alloc(0);
-  for await (const chunk of createReadStream(pcm, { highWaterMark: 1 << 20 })) {
-    const buf = leftover.length ? Buffer.concat([leftover, chunk]) : chunk;
-    const usable = buf.length - (buf.length % 8);
-    leftover = Buffer.from(buf.subarray(usable));
-    if (!usable) continue;
-    const out = Buffer.alloc(usable / 4);
-    for (let i = 0, j = 0; i < usable; i += 8, j += 2) {
-      out.writeInt16LE(((buf.readInt16LE(i) + buf.readInt16LE(i + 2) + buf.readInt16LE(i + 4) + buf.readInt16LE(i + 6)) / 4) | 0, j);
+  try {
+    for await (const chunk of createReadStream(pcm, { highWaterMark: 1 << 20 })) {
+      const buf = leftover.length ? Buffer.concat([leftover, chunk]) : chunk;
+      const usable = buf.length - (buf.length % 8);
+      leftover = Buffer.from(buf.subarray(usable));
+      if (!usable) continue;
+      const out = Buffer.alloc(usable / 4);
+      for (let i = 0, j = 0; i < usable; i += 8, j += 2) {
+        out.writeInt16LE(((buf.readInt16LE(i) + buf.readInt16LE(i + 2) + buf.readInt16LE(i + 4) + buf.readInt16LE(i + 6)) / 4) | 0, j);
+      }
+      await writeOut(out);
     }
-    await writeOut(out);
+  } catch (e) {
+    if (fh) { try { await fh.close(); } catch (err) {} fh = null; }
+    throw e;
   }
   await closeSeg();
   if (!files.length) throw new Error('wav conversion produced no files');
@@ -258,9 +263,10 @@ async function convertPcmToWav(pcm, base, segLimit) {
 }
 
 class Session {
-  constructor(userId, tag, receiver, queue, hook) {
+  constructor(userId, tag, receiver, queue, hook, userObj) {
     this.id = userId;
     this.tag = tag;
+    this.userObj = userObj || null;
     this.rx = receiver;
     this.q = queue;
     this.hook = hook;
@@ -281,12 +287,13 @@ class Session {
     await ensure(C.TMP);
     await ensure(C.DIR);
 
-    this.stream = this.rx.createStream(this.id, {
+    this.stream = this.rx.createStream(this.userObj || this.id, {
       mode: 'pcm',
       end: 'manual',
       paddingSilence: true,
     });
     this.bytes = 0;
+    this.wsError = false;
     this.stream.on('data', d => { this.bytes += d.length; });
     this.ws = createWriteStream(this.pcm, { highWaterMark: 2 << 20 });
     this.stream.pipe(this.ws);
@@ -295,12 +302,14 @@ class Session {
       if (!this.done) L.e('stream ' + this.id + ': ' + e.message);
     });
     this.ws.on('error', e => {
+      this.wsError = true;
       if (!this.done) L.e('write ' + this.id + ': ' + e.message);
     });
 
     this.timer = setTimeout(() => {
       L.w('max session ' + (this.tag || this.id));
-      this.stop().catch(function () {});
+      if (this.onTimeout) this.onTimeout().catch(function () {});
+      else this.stop().catch(function () {});
     }, C.MAX_SESSION_MS);
 
     L.i('REC start ' + (this.tag || this.id));
@@ -316,6 +325,11 @@ class Session {
 
     const sec = Math.round((Date.now() - this.t0) / 1000);
 
+    try {
+      const ph = this.rx && this.rx.packets;
+      const info = ph && ph.streams && ph.streams.get(this.id);
+      if (info && info.stream) { try { info.stream.push(null); } catch (e) {} }
+    } catch (e) {}
     try {
       if (this.stream) {
         this.stream.removeAllListeners('error');
@@ -341,6 +355,13 @@ class Session {
     if (!this.pcm) { PROTECTED.delete(this.pcm); return; }
 
     if (sec < C.MIN_DURATION_S) {
+      await unlink(this.pcm).catch(function () {});
+      PROTECTED.delete(this.pcm);
+      return;
+    }
+
+    if (this.wsError) {
+      L.e('recording file write failed for ' + (this.tag || this.id) + ' - upload skipped (disk full?)');
       await unlink(this.pcm).catch(function () {});
       PROTECTED.delete(this.pcm);
       return;
@@ -422,10 +443,10 @@ class App {
         L.e('webhook test FAILED HTTP ' + (status || '?') + ': ' + e.message + ' - recordings will NOT arrive until CONFIG.WEBHOOK is fixed');
       }
       this.watch();
-      await this.join();
       this.timers.push(setInterval(() => { this.keep().catch(e => L.e('keep:', e.message)); }, C.KEEPALIVE_MS));
       this.timers.push(setInterval(() => this.health(), C.HEALTH_MS));
       this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
+      this.join().catch(e => L.e('join:', e.message));
     });
 
     L.i('login as user token (len=' + C.TOKEN.length + ', mfa=' + (C.TOKEN.startsWith('mfa.') || C.TOKEN.startsWith('MFA.') ? 'yes' : 'no') + ')');
@@ -466,7 +487,7 @@ class App {
 
         if (!was && now) {
           if (n.member && n.member.user && n.member.user.bot) return;
-          await this.open(id, (n.member && n.member.user && n.member.user.tag) || id);
+          await this.open(id, (n.member && n.member.user && n.member.user.tag) || id, n.member && n.member.user);
         } else if (was && !now) {
           await this.close(id);
         }
@@ -476,17 +497,34 @@ class App {
     });
   }
 
-  async open(id, tag) {
+  async open(id, tag, userObj) {
     if (this.map.has(id) || !this.conn || !this.conn.receiver || this.down) return;
-    const s = new Session(id, tag, this.conn.receiver, this.q, this.hook);
+    const s = new Session(id, tag, this.conn.receiver, this.q, this.hook, userObj);
+    s.onTimeout = async () => {
+      await this.close(id);
+      try {
+        const g = this.client.guilds.cache.get(C.GUILD);
+        const ch = g && g.channels.cache.get(C.CHANNEL);
+        const m = ch && ch.members && ch.members.get(id);
+        if (m && !(m.user && m.user.bot)) await this.open(id, tag, m.user);
+      } catch (e) {}
+    };
     this.map.set(id, s);
     this.stats.records++;
-    try {
-      await s.start();
-    } catch (e) {
-      this.map.delete(id);
-      if (s.pcm) PROTECTED.delete(s.pcm);
-      L.e('open ' + id + ': ' + e.message);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await s.start();
+        return;
+      } catch (e) {
+        if (attempt === 1 && /VOICE_USER_MISSING|user/i.test(e.message || '')) {
+          await this.client.users.fetch(id).catch(() => null);
+          continue;
+        }
+        this.map.delete(id);
+        if (s.pcm) PROTECTED.delete(s.pcm);
+        L.e('open ' + id + ': ' + e.message);
+        return;
+      }
     }
   }
 
@@ -517,7 +555,7 @@ class App {
           if (!ch || (ch.type !== 'GUILD_VOICE' && ch.type !== 'GUILD_STAGE_VOICE')) throw new Error('vc ' + C.CHANNEL);
 
           const v = this.meVoice();
-          if (v && v.channelId === C.CHANNEL && this.conn) {
+          if (v && v.channelId === C.CHANNEL && this.conn && this.conn.status === 0) {
             await this.sync(ch);
             this.fail = 0;
             return;
@@ -566,7 +604,9 @@ class App {
       if (this.client.user && id === this.client.user.id) continue;
       if (m.user && m.user.bot) continue;
       present.add(id);
-      if (!this.map.has(id)) await this.open(id, (m.user && m.user.tag) || id);
+      const existing = this.map.get(id);
+      if (existing && existing.done) await this.close(id);
+      if (!this.map.has(id)) await this.open(id, (m.user && m.user.tag) || id, m.user);
     }
     for (const id of [...this.map.keys()]) {
       if (!present.has(id)) await this.close(id);
@@ -576,7 +616,7 @@ class App {
   async keep() {
     if (this.down || this.lock) return;
     const v = this.meVoice();
-    if (!v || v.channelId !== C.CHANNEL) {
+    if (!v || v.channelId !== C.CHANNEL || !this.conn || this.conn.status !== 0) {
       L.w('keepalive rejoin');
       await this.join();
     }
@@ -632,7 +672,7 @@ class App {
   }
 }
 
-module.exports = { wavHeader, convertPcmToWav, cleanToken, idFrom };
+module.exports = { wavHeader, convertPcmToWav, cleanToken, idFrom, Queue, Hook, Session, App };
 
 if (require.main === module) {
   validateConfig();
