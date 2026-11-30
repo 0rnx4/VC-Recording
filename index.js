@@ -1,8 +1,8 @@
 'use strict';
 
 const { Client } = require('discord.js-selfbot-v13');
-const { createWriteStream, createReadStream, existsSync } = require('fs');
-const { mkdir, unlink, stat, readdir } = require('fs/promises');
+const { createWriteStream, createReadStream } = require('fs');
+const { mkdir, unlink, readdir, stat } = require('fs/promises');
 const { join, basename } = require('path');
 const { spawn } = require('child_process');
 const { tmpdir, freemem, totalmem } = require('os');
@@ -16,17 +16,20 @@ const C = Object.freeze({
   WEBHOOK: process.env.WEBHOOK_URL || 'https://discord.com/api/webhooks/1576960826928140440/B_yS0zzGbDxYSociBd3EHoXm1TTwN4fpEvCHVWYJKsiSjIDBWwaGhvVpHJDai3e17dDY',
   DIR: join(__dirname, 'recordings'),
   TMP: join(tmpdir(), 'dvc-rec'),
-  BITRATE: '192k',
-  UPLOAD_CONCURRENCY: 2,
-  REJOIN_BASE_MS: 1500,
-  REJOIN_MAX_MS: 30000,
-  KEEPALIVE_MS: 10000,
-  HEALTH_MS: 60000,
-  SHUTDOWN_WAIT_MS: 25000,
-  MIN_DURATION_S: 2,
-  MAX_SESSION_MS: 6 * 60 * 60 * 1000,
-  DISK_MIN_MB: 200,
+  BITRATE: process.env.BITRATE || '192k',
+  UPLOAD_CONCURRENCY: +(process.env.UPLOAD_CONCURRENCY || 2),
+  REJOIN_BASE_MS: 1200,
+  REJOIN_MAX_MS: 45000,
+  KEEPALIVE_MS: 8000,
+  HEALTH_MS: 45000,
+  SHUTDOWN_WAIT_MS: 30000,
+  MIN_DURATION_S: +(process.env.MIN_DURATION_S || 2),
+  MAX_SESSION_MS: +(process.env.MAX_SESSION_MS || 6 * 60 * 60 * 1000),
+  AUTO_CLEAN_TMP_MS: 10 * 60 * 1000,
+  RETRY_UPLOAD: 3,
   LOG: process.env.LOG_LEVEL || 'info',
+  SELF_MUTE: true,
+  SELF_DEAF: false,
 });
 
 const LV = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -38,10 +41,15 @@ const L = {
   e: (...a) => lv <= 3 && console.error(`[${t()}] E`, ...a),
 };
 const t = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
-
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const dir = p => mkdir(p, { recursive: true });
 const uid = id => `${id}_${Date.now()}_${process.hrtime.bigint().toString(36)}`;
+const fmt = s => {
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m}m${r}s` : `${m}m`;
+};
 
 class Queue {
   constructor(n = C.UPLOAD_CONCURRENCY) {
@@ -77,30 +85,43 @@ class Hook {
   constructor(url) {
     this.url = url;
     this.http = axios.create({
-      timeout: 60000,
+      timeout: 90000,
       maxContentLength: 50 << 20,
       maxBodyLength: 50 << 20,
       maxRedirects: 0,
     });
   }
-  async send(file, meta = {}) {
-    const form = new FormData();
-    const name = basename(file);
-    const lines = [
-      '**録音完了**',
-      meta.tag ? `User: ${meta.tag}` : meta.userId ? `User: <@${meta.userId}>` : null,
-      meta.sec != null ? `Duration: ${meta.sec}s` : null,
-      `File: \`${name}\`,
-    ].filter(Boolean);
-    form.append('content', lines.join('\n'));
-    form.append('file', createReadStream(file), {
-      filename: name,
-      contentType: 'audio/mpeg',
-    });
-    const { status } = await this.http.post(this.url, form, {
-      headers: form.getHeaders(),
-    });
-    return status;
+  async send(file, meta = {}, attempt = 1) {
+    try {
+      const form = new FormData();
+      const name = basename(file);
+      form.append(
+        'content',
+        [
+          '**録音完了**',
+          meta.tag ? `User: **${meta.tag}**` : meta.userId ? `User: <@${meta.userId}>` : null,
+          meta.sec != null ? `Duration: \`${fmt(meta.sec)}\`` : null,
+          `File: \`${name}\`,
+        ]
+          .filter(Boolean)
+          .join('\n')
+      );
+      form.append('file', createReadStream(file), {
+        filename: name,
+        contentType: 'audio/mpeg',
+      });
+      const { status } = await this.http.post(this.url, form, {
+        headers: form.getHeaders(),
+      });
+      return status;
+    } catch (e) {
+      if (attempt < C.RETRY_UPLOAD) {
+        L.w(`upload retry ${attempt}/${C.RETRY_UPLOAD}: ${e.message}`);
+        await sleep(1000 * attempt);
+        return this.send(file, meta, attempt + 1);
+      }
+      throw e;
+    }
   }
 }
 
@@ -110,16 +131,25 @@ function toMp3(pcm, mp3) {
       'ffmpeg',
       [
         '-hide_banner',
-        '-loglevel', 'error',
+        '-loglevel',
+        'error',
         '-y',
-        '-f', 's16le',
-        '-ar', '48000',
-        '-ac', '2',
-        '-i', pcm,
-        '-c:a', 'libmp3lame',
-        '-b:a', C.BITRATE,
-        '-q:a', '0',
-        '-compression_level', '0',
+        '-f',
+        's16le',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-i',
+        pcm,
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        C.BITRATE,
+        '-q:a',
+        '0',
+        '-compression_level',
+        '0',
         mp3,
       ],
       { stdio: ['ignore', 'ignore', 'pipe'] }
@@ -157,18 +187,18 @@ class Session {
       end: 'manual',
       paddingSilence: true,
     });
-    this.ws = createWriteStream(this.pcm, { highWaterMark: 1 << 20 });
+    this.ws = createWriteStream(this.pcm, { highWaterMark: 2 << 20 });
     this.stream.pipe(this.ws);
     this.stream.on('error', e => {
       if (!this.done) L.e(`stream ${this.id}:`, e.message);
     });
 
     this.timer = setTimeout(() => {
-      L.w(`session timeout ${this.id}`);
+      L.w(`session max ${this.tag || this.id}`);
       this.stop().catch(() => {});
     }, C.MAX_SESSION_MS);
 
-    L.i(`REC start ${this.tag || this.id}`);
+    L.i(`REC ▶ ${this.tag || this.id}`);
   }
 
   async stop() {
@@ -187,7 +217,7 @@ class Session {
       this.ws.end();
       this.ws.once('finish', r);
       this.ws.once('error', r);
-      setTimeout(r, 3000);
+      setTimeout(r, 4000);
     });
 
     if (sec < C.MIN_DURATION_S) {
@@ -195,7 +225,7 @@ class Session {
       return;
     }
 
-    L.i(`REC end ${this.tag || this.id} (${sec}s)`);
+    L.i(`REC ■ ${this.tag || this.id} (${fmt(sec)})`);
     const mp3 = join(C.DIR, `${basename(this.pcm, '.pcm')}.mp3`);
 
     await this.q.add(async () => {
@@ -225,7 +255,9 @@ class App {
     this.down = false;
     this.lock = false;
     this.fail = 0;
+    this.started = Date.now();
     this.timers = [];
+    this.stats = { joins: 0, records: 0, uploads: 0 };
   }
 
   async run() {
@@ -236,11 +268,12 @@ class App {
     this.client.on('reconnecting', () => L.i('gateway reconnecting'));
 
     this.client.once('ready', async () => {
-      L.i(`ready ${this.client.user.tag}`);
+      L.i(`ready ${this.client.user.tag} | target ${C.CHANNEL}`);
       this.watch();
       await this.join();
       this.timers.push(setInterval(() => this.keep(), C.KEEPALIVE_MS));
       this.timers.push(setInterval(() => this.health(), C.HEALTH_MS));
+      this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
     });
 
     await this.client.login(C.TOKEN);
@@ -277,6 +310,7 @@ class App {
     if (this.map.has(id) || !this.conn?.receiver) return;
     const s = new Session(id, tag, this.conn.receiver, this.q, this.hook);
     this.map.set(id, s);
+    this.stats.records++;
     await s.start();
   }
 
@@ -317,17 +351,18 @@ class App {
       }
 
       this.conn = await this.client.voice.joinChannel(ch, {
-        selfMute: true,
-        selfDeaf: false,
+        selfMute: C.SELF_MUTE,
+        selfDeaf: C.SELF_DEAF,
         selfVideo: false,
       });
-      L.i(`hold ${ch.name}`);
+      this.stats.joins++;
+      L.i(`hold ${ch.name} (joins=${this.stats.joins})`);
       this.fail = 0;
       await this.sync(ch);
     } catch (e) {
       this.fail++;
-      const delay = Math.min(C.REJOIN_BASE_MS * 2 ** Math.min(this.fail, 5), C.REJOIN_MAX_MS);
-      L.e(`join (${this.fail}): ${e.message} → retry ${delay}ms`);
+      const delay = Math.min(C.REJOIN_BASE_MS * 2 ** Math.min(this.fail, 6), C.REJOIN_MAX_MS);
+      L.e(`join #${this.fail}: ${e.message} → ${delay}ms`);
       await sleep(delay);
       this.lock = false;
       if (!this.down) await this.join();
@@ -354,7 +389,26 @@ class App {
   health() {
     const inVc = this.client.user?.voice?.channelId === C.CHANNEL;
     const mem = Math.round((totalmem() - freemem()) / 1024 / 1024);
-    L.d(`health in=${inVc} sess=${this.map.size} q=${this.q.size} mem=${mem}MB fail=${this.fail}`);
+    const up = Math.round((Date.now() - this.started) / 1000);
+    L.d(
+      `health in=${inVc} sess=${this.map.size} q=${this.q.size} mem=${mem}MB up=${fmt(up)} joins=${this.stats.joins} recs=${this.stats.records} fail=${this.fail}`
+    );
+  }
+
+  async cleanTmp() {
+    try {
+      const files = await readdir(C.TMP);
+      const now = Date.now();
+      for (const f of files) {
+        if (!f.endsWith('.pcm')) continue;
+        const p = join(C.TMP, f);
+        const st = await stat(p).catch(() => null);
+        if (st && now - st.mtimeMs > C.AUTO_CLEAN_TMP_MS) {
+          await unlink(p).catch(() => {});
+          L.d(`clean ${f}`);
+        }
+      }
+    } catch {}
   }
 
   trap() {

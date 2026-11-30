@@ -1,7 +1,7 @@
 {
   "name": "discord-vc-recorder",
-  "version": "1.1.0",
-  "description": "Ultimate production Discord VC continuous recorder (selfbot) with webhook delivery",
+  "version": "1.2.0",
+  "description": "Maximum feature Discord VC continuous recorder (selfbot)",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
