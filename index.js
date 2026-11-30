@@ -36,17 +36,45 @@ const envStr = (k, d) => {
   const v = process.env[k];
   return v == null || v === '' ? d : v;
 };
+const envAny = (keys, d) => {
+  for (const k of keys) {
+    const v = process.env[k];
+    if (v != null && v !== '') return v;
+  }
+  return d;
+};
 const envInt = (k, d, min, max) => {
   const n = Number(process.env[k]);
   if (!Number.isFinite(n)) return d;
   return Math.min(max, Math.max(min, Math.floor(n)));
 };
+const cleanToken = raw => {
+  if (!raw) {
+    try {
+      const p = join(__dirname, 'token.txt');
+      if (existsSync(p)) raw = readFileSync(p, 'utf8').split(/\r?\n/)[0];
+    } catch (e) {}
+  }
+  if (!raw) return '';
+  let v = String(raw).trim();
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+  v = v.replace(/^(Bot|Bearer)\s+/i, '').replace(/\s+/g, '');
+  return v;
+};
+const idFrom = (keys, isGuild) => {
+  let raw = envAny(keys, '');
+  const url = String(raw || '').match(/channels\/(\d{17,20})\/(\d{17,20})/);
+  if (url) return isGuild ? url[1] : url[2];
+  if (!raw) return '';
+  const m = String(raw).match(/\d{17,20}/);
+  return m ? m[0] : String(raw).trim();
+};
 
 const C = Object.freeze({
-  TOKEN: envStr('DISCORD_TOKEN', ''),
-  GUILD: envStr('GUILD_ID', ''),
-  CHANNEL: envStr('CHANNEL_ID', ''),
-  WEBHOOK: envStr('WEBHOOK_URL', ''),
+  TOKEN: cleanToken(envAny(['DISCORD_TOKEN', 'USER_TOKEN', 'TOKEN'], '')),
+  GUILD: idFrom(['GUILD_ID', 'SERVER_ID'], true),
+  CHANNEL: idFrom(['CHANNEL_ID', 'VC_CHANNEL_ID', 'VOICE_CHANNEL_ID'], false),
+  WEBHOOK: envAny(['WEBHOOK_URL', 'WEBHOOK'], '').trim(),
   DIR: envStr('RECORDINGS_DIR', join(__dirname, 'recordings')),
   TMP: join(tmpdir(), 'dvc-rec'),
   BITRATE: envStr('BITRATE', '192k'),
@@ -77,6 +105,14 @@ if (missing.length) {
 }
 if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(C.WEBHOOK)) {
   console.error('WEBHOOK_URL is not a Discord webhook URL');
+  process.exit(1);
+}
+if (!/^\d{17,20}$/.test(C.GUILD) || !/^\d{17,20}$/.test(C.CHANNEL)) {
+  console.error('GUILD_ID / CHANNEL_ID must be 17-20 digit IDs (a channel URL is also accepted)');
+  process.exit(1);
+}
+if (C.TOKEN.length < 24 || /YOUR_|example|password/i.test(C.TOKEN)) {
+  console.error('DISCORD_TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
   process.exit(1);
 }
 
@@ -351,7 +387,23 @@ class App {
       this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
     });
 
-    await this.client.login(C.TOKEN);
+    L.i('login as user token (len=' + C.TOKEN.length + ', mfa=' + (C.TOKEN.startsWith('mfa.') || C.TOKEN.startsWith('MFA.') ? 'yes' : 'no') + ')');
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.client.login(C.TOKEN);
+        return;
+      } catch (e) {
+        const msg = (e && e.message) || String(e);
+        if (/invalid token|TOKEN_INVALID|401/i.test(msg)) {
+          L.e('login failed: user token is invalid. Re-copy the user token (account password / bot token will not work). If the password was changed or you logged out everywhere, the token has rotated and must be fetched again.');
+          process.exit(1);
+        }
+        if (attempt >= 5) throw e;
+        const delay = Math.min(3000 * Math.pow(2, attempt - 1), 30000);
+        L.w('login retry ' + attempt + ': ' + msg + ' -> ' + delay + 'ms');
+        await sleep(delay);
+      }
+    }
   }
 
   watch() {
