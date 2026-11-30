@@ -1,9 +1,8 @@
 'use strict';
 
 const { createWriteStream, createReadStream } = require('fs');
-const { mkdir, unlink, readdir, stat } = require('fs/promises');
+const { mkdir, unlink, readdir, stat, open } = require('fs/promises');
 const { join, basename } = require('path');
-const { spawn } = require('child_process');
 const { tmpdir, freemem, totalmem } = require('os');
 
 (function checkOpus() {
@@ -23,7 +22,6 @@ const CONFIG = {
   GUILD: '',
   CHANNEL: '',
   WEBHOOK: '',
-  BITRATE: '192k',
   LOG_LEVEL: 'info',
   MIN_DURATION_S: 2,
   MAX_SESSION_MS: 21600000,
@@ -57,7 +55,6 @@ const C = Object.freeze({
   WEBHOOK: String(CONFIG.WEBHOOK || '').trim(),
   DIR: join(__dirname, 'recordings'),
   TMP: join(tmpdir(), 'dvc-rec'),
-  BITRATE: String(CONFIG.BITRATE || '192k'),
   UPLOAD_CONCURRENCY: clampInt(CONFIG.UPLOAD_CONCURRENCY, 2, 1, 8),
   REJOIN_BASE_MS: 1500,
   REJOIN_MAX_MS: 60000,
@@ -70,30 +67,31 @@ const C = Object.freeze({
   RETRY_UPLOAD: 4,
   JOIN_COOLDOWN_MS: 2500,
   MAX_UPLOAD_BYTES: 24 << 20,
-  SPLIT_SEGMENT_S: 540,
   LOG: String(CONFIG.LOG_LEVEL || 'info').toLowerCase(),
 });
 
-const missing = [];
-if (!C.TOKEN) missing.push('TOKEN');
-if (!C.GUILD) missing.push('GUILD');
-if (!C.CHANNEL) missing.push('CHANNEL');
-if (!C.WEBHOOK) missing.push('WEBHOOK');
-if (missing.length) {
-  console.error('index.js at the top: CONFIG is empty: ' + missing.join(', ') + ' - fill them in and restart');
-  process.exit(1);
-}
-if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(C.WEBHOOK)) {
-  console.error('CONFIG.WEBHOOK is not a Discord webhook URL');
-  process.exit(1);
-}
-if (!/^\d{17,20}$/.test(C.GUILD) || !/^\d{17,20}$/.test(C.CHANNEL)) {
-  console.error('CONFIG.GUILD / CONFIG.CHANNEL must be 17-20 digit IDs (a channel URL is also accepted)');
-  process.exit(1);
-}
-if (C.TOKEN.length < 24 || /YOUR_|example|password/i.test(C.TOKEN)) {
-  console.error('CONFIG.TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
-  process.exit(1);
+function validateConfig() {
+  const missing = [];
+  if (!C.TOKEN) missing.push('TOKEN');
+  if (!C.GUILD) missing.push('GUILD');
+  if (!C.CHANNEL) missing.push('CHANNEL');
+  if (!C.WEBHOOK) missing.push('WEBHOOK');
+  if (missing.length) {
+    console.error('index.js at the top: CONFIG is empty: ' + missing.join(', ') + ' - fill them in and restart');
+    process.exit(1);
+  }
+  if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(C.WEBHOOK)) {
+    console.error('CONFIG.WEBHOOK is not a Discord webhook URL');
+    process.exit(1);
+  }
+  if (!/^\d{17,20}$/.test(C.GUILD) || !/^\d{17,20}$/.test(C.CHANNEL)) {
+    console.error('CONFIG.GUILD / CONFIG.CHANNEL must be 17-20 digit IDs (a channel URL is also accepted)');
+    process.exit(1);
+  }
+  if (C.TOKEN.length < 24 || /YOUR_|example|password/i.test(C.TOKEN)) {
+    console.error('CONFIG.TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
+    process.exit(1);
+  }
 }
 
 const LV = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -168,7 +166,7 @@ class Hook {
       if (meta.part) lines.push('Part: `' + meta.part + '`');
       lines.push('File: `' + name + '`');
       form.append('content', lines.join('\n'));
-      form.append('file', createReadStream(file), { filename: name, contentType: 'audio/mpeg' });
+      form.append('file', createReadStream(file), { filename: name, contentType: name.endsWith('.wav') ? 'audio/wav' : 'audio/mpeg' });
       const res = await this.http.post(this.url, form, { headers: form.getHeaders() });
       return res.status;
     } catch (e) {
@@ -191,35 +189,72 @@ class Hook {
   }
 }
 
-let FFMPEG = 'ffmpeg';
-try { FFMPEG = require('ffmpeg-static') || 'ffmpeg'; } catch (e) {}
-
-function runFfmpeg(args) {
-  return new Promise(function (ok, no) {
-    const p = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let err = '';
-    p.stderr.on('data', function (d) { err = (err + d).slice(-1000); });
-    p.on('close', function (c) {
-      if (c === 0) ok();
-      else no(new Error('ffmpeg ' + c + ': ' + err.slice(-300)));
-    });
-    p.on('error', no);
-  });
+function wavHeader(dataBytes) {
+  const b = Buffer.alloc(44);
+  b.write('RIFF', 0);
+  b.writeUInt32LE(36 + dataBytes, 4);
+  b.write('WAVE', 8);
+  b.write('fmt ', 12);
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20);
+  b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(24000, 24);
+  b.writeUInt32LE(48000, 28);
+  b.writeUInt16LE(2, 32);
+  b.writeUInt16LE(16, 34);
+  b.write('data', 36);
+  b.writeUInt32LE(dataBytes, 40);
+  return b;
 }
 
-function toMp3(pcm, mp3) {
-  return runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', pcm, '-c:a', 'libmp3lame', '-b:a', C.BITRATE, mp3]).then(() => mp3);
-}
-
-async function splitMp3(mp3) {
-  const base = mp3.slice(0, -4);
-  const pattern = base + '_part%03d.mp3';
-  await runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-i', mp3, '-f', 'segment', '-segment_time', String(C.SPLIT_SEGMENT_S), '-c', 'copy', pattern]);
-  const dir = C.DIR;
-  const prefix = basename(base) + '_part';
-  const files = (await readdir(dir)).filter(f => f.startsWith(prefix) && f.endsWith('.mp3')).sort();
-  if (!files.length) throw new Error('split produced no parts');
-  return files.map(f => join(dir, f));
+async function convertPcmToWav(pcm, base, segLimit) {
+  segLimit = segLimit || (C.MAX_UPLOAD_BYTES - 44);
+  segLimit -= segLimit % 2;
+  const files = [];
+  let fh = null;
+  let cur = null;
+  let curBytes = 0;
+  let idx = 0;
+  const openSeg = async () => {
+    idx++;
+    cur = base + '_part' + String(idx).padStart(3, '0') + '.wav';
+    fh = await open(cur, 'w+');
+    await fh.write(wavHeader(0), 0, 44, 0);
+    curBytes = 0;
+    files.push(cur);
+  };
+  const closeSeg = async () => {
+    if (!fh) return;
+    await fh.write(wavHeader(curBytes), 0, 44, 0);
+    await fh.close();
+    fh = null;
+  };
+  const writeOut = async buf => {
+    let off = 0;
+    while (off < buf.length) {
+      if (!fh) await openSeg();
+      const n = Math.min(segLimit - curBytes, buf.length - off);
+      await fh.write(buf, off, n, 44 + curBytes);
+      curBytes += n;
+      off += n;
+      if (curBytes >= segLimit) await closeSeg();
+    }
+  };
+  let leftover = Buffer.alloc(0);
+  for await (const chunk of createReadStream(pcm, { highWaterMark: 1 << 20 })) {
+    const buf = leftover.length ? Buffer.concat([leftover, chunk]) : chunk;
+    const usable = buf.length - (buf.length % 8);
+    leftover = Buffer.from(buf.subarray(usable));
+    if (!usable) continue;
+    const out = Buffer.alloc(usable / 4);
+    for (let i = 0, j = 0; i < usable; i += 8, j += 2) {
+      out.writeInt16LE(((buf.readInt16LE(i) + buf.readInt16LE(i + 2) + buf.readInt16LE(i + 4) + buf.readInt16LE(i + 6)) / 4) | 0, j);
+    }
+    await writeOut(out);
+  }
+  await closeSeg();
+  if (!files.length) throw new Error('wav conversion produced no files');
+  return files;
 }
 
 class Session {
@@ -235,6 +270,8 @@ class Session {
     this.t0 = 0;
     this.done = false;
     this.timer = null;
+    this.bytes = 0;
+    this.spoke = false;
   }
 
   async start() {
@@ -310,38 +347,30 @@ class Session {
     }
 
     const pcmBytes = this.bytes || 0;
-    L.i('REC end ' + (this.tag || this.id) + ' (' + fmt(sec) + ', pcm ' + pcmBytes + 'B)');
+    L.i('REC end ' + (this.tag || this.id) + ' (' + fmt(sec) + ', pcm ' + pcmBytes + 'B, spoke=' + (this.spoke ? 'yes' : 'no') + ')');
     if (pcmBytes < 9600) {
-      L.w('no audio received from ' + (this.tag || this.id) + ' - nothing to upload (user never spoke, or opus/SSRC failed)');
+      L.w(this.spoke
+        ? 'speaking was detected but NO audio packets arrived from ' + (this.tag || this.id) + ' - decode/SSRC problem, nothing to upload'
+        : 'no audio received from ' + (this.tag || this.id) + ' - user did not speak while the recorder was in the VC, nothing to upload');
       await unlink(this.pcm).catch(function () {});
       PROTECTED.delete(this.pcm);
       return;
     }
-    const mp3 = join(C.DIR, basename(this.pcm, '.pcm') + '.mp3');
+    const base = join(C.DIR, basename(this.pcm, '.pcm'));
     const pcm = this.pcm;
 
     await this.q.add(async () => {
-      let parts = [];
+      let files = [];
       try {
-        await toMp3(pcm, mp3);
-        const st0 = await stat(mp3);
-        L.i('MP3 ' + basename(mp3) + ' ' + st0.size + 'B -> webhook');
-        if (st0.size <= C.MAX_UPLOAD_BYTES) {
-          const st = await this.hook.send(mp3, { userId: this.id, tag: this.tag, sec });
-          L.i('UP ' + st + ' ' + basename(mp3));
-          await unlink(mp3).catch(function () {});
-        } else {
-          parts = await splitMp3(mp3);
-          L.w('split ' + basename(mp3) + ' -> ' + parts.length + ' parts');
-          for (let i = 0; i < parts.length; i++) {
-            const st = await this.hook.send(parts[i], { userId: this.id, tag: this.tag, sec, part: (i + 1) + '/' + parts.length });
-            L.i('UP ' + st + ' ' + basename(parts[i]));
-          }
-          await Promise.allSettled([unlink(mp3), ...parts.map(p => unlink(p))]);
-          parts = [];
+        files = await convertPcmToWav(pcm, base);
+        for (let i = 0; i < files.length; i++) {
+          const st = await this.hook.send(files[i], { userId: this.id, tag: this.tag, sec, part: files.length > 1 ? (i + 1) + '/' + files.length : null });
+          L.i('UP ' + st + ' ' + basename(files[i]));
         }
+        await Promise.allSettled(files.map(p => unlink(p)));
+        files = [];
       } catch (e) {
-        L.e('up ' + this.id + ': ' + e.message + ' (kept local: ' + basename(mp3) + ')');
+        L.e('up ' + this.id + ': ' + e.message + ' (kept local: ' + files.map(f => basename(f)).join(', ') + ')');
       } finally {
         await unlink(pcm).catch(function () {});
         PROTECTED.delete(pcm);
@@ -508,6 +537,12 @@ class App {
             selfDeaf: false,
             selfVideo: false,
           });
+          this.conn.on('speaking', (user, speaking) => {
+            if (!user || !speaking) return;
+            const s = this.map.get(user.id);
+            if (s) s.spoke = true;
+            L.i('speaking ' + (user.tag || user.id));
+          });
           this.stats.joins++;
           L.i('hold ' + ch.name + ' (#' + this.stats.joins + ')');
           this.fail = 0;
@@ -597,13 +632,18 @@ class App {
   }
 }
 
-(async () => {
-  try {
-    await ensure(C.DIR);
-    await ensure(C.TMP);
-    await new App().run();
-  } catch (e) {
-    L.e('fatal:', e.message);
-    process.exit(1);
-  }
-})();
+module.exports = { wavHeader, convertPcmToWav, cleanToken, idFrom };
+
+if (require.main === module) {
+  validateConfig();
+  (async () => {
+    try {
+      await ensure(C.DIR);
+      await ensure(C.TMP);
+      await new App().run();
+    } catch (e) {
+      L.e('fatal:', e.message);
+      process.exit(1);
+    }
+  })();
+}
