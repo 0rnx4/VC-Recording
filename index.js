@@ -1,11 +1,34 @@
 'use strict';
 
-const { Client } = require('discord.js-selfbot-v13');
-const { createWriteStream, createReadStream } = require('fs');
+const { createWriteStream, createReadStream, readFileSync, existsSync } = require('fs');
 const { mkdir, unlink, readdir, stat } = require('fs/promises');
 const { join, basename } = require('path');
 const { spawn } = require('child_process');
 const { tmpdir, freemem, totalmem } = require('os');
+
+(function loadDotEnv() {
+  try {
+    const p = join(__dirname, '.env');
+    if (!existsSync(p)) return;
+    for (const line of readFileSync(p, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (!m || process.env[m[1]] != null) continue;
+      let v = m[2];
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+      process.env[m[1]] = v;
+    }
+  } catch (e) {}
+})();
+
+(function checkOpus() {
+  for (const name of ['@discordjs/opus', 'node-opus', 'opusscript']) {
+    try { require(name); return; } catch (e) {}
+  }
+  console.error('opus decoder not found: run "npm install" with the updated package.json (Katabump: upload package.json, delete node_modules, then Restart)');
+  process.exit(1);
+})();
+
+const { Client } = require('discord.js-selfbot-v13');
 const FormData = require('form-data');
 const axios = require('axios');
 

@@ -36,6 +36,17 @@ export UPLOAD_CONCURRENCY=2
 export RECORDINGS_DIR=./recordings
 ```
 
+ルートに `.env` ファイルを置く方式でもよい（依存なしで自前読み込みする。本物の環境変数が優先）。
+
+## Katabump で動かす場合
+
+1. `index.js` / `package.json` / `package-lock.json` をサーバーのルートに上書きする（`node_modules` はアップロードしない）
+2. Files で `node_modules` フォルダがあれば削除する
+3. ルートに `.env` を作り、必須4項目を書く
+4. Restart する（起動時に `npm install` が自動で走り、`opusscript` 等が入る）
+
+`Cannot find module 'opusscript'` が出る場合は 1〜2 ができていない。代替として Startup タブの **ADDITIONAL NODE PACKAGES** に `opusscript tweetnacl` を入れてもよい。
+
 ## 起動
 
 ```bash
