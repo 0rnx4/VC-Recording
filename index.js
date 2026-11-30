@@ -18,15 +18,16 @@ const C = Object.freeze({
   TMP: join(tmpdir(), 'dvc-rec'),
   BITRATE: process.env.BITRATE || '192k',
   UPLOAD_CONCURRENCY: Math.max(1, +(process.env.UPLOAD_CONCURRENCY || 2)),
-  REJOIN_BASE_MS: 1200,
-  REJOIN_MAX_MS: 45000,
-  KEEPALIVE_MS: 8000,
-  HEALTH_MS: 45000,
-  SHUTDOWN_WAIT_MS: 30000,
+  REJOIN_BASE_MS: 1500,
+  REJOIN_MAX_MS: 60000,
+  KEEPALIVE_MS: 10000,
+  HEALTH_MS: 60000,
+  SHUTDOWN_WAIT_MS: 45000,
   MIN_DURATION_S: Math.max(0, +(process.env.MIN_DURATION_S || 2)),
   MAX_SESSION_MS: Math.max(60000, +(process.env.MAX_SESSION_MS || 21600000)),
   AUTO_CLEAN_TMP_MS: 600000,
-  RETRY_UPLOAD: 3,
+  RETRY_UPLOAD: 4,
+  JOIN_COOLDOWN_MS: 2500,
   LOG: process.env.LOG_LEVEL || 'info',
 });
 
@@ -78,7 +79,7 @@ class Hook {
   constructor(url) {
     this.url = url;
     this.http = axios.create({
-      timeout: 90000,
+      timeout: 120000,
       maxContentLength: 50 << 20,
       maxBodyLength: 50 << 20,
       maxRedirects: 0,
@@ -105,7 +106,7 @@ class Hook {
     } catch (e) {
       if (attempt < C.RETRY_UPLOAD) {
         L.w(`upload retry ${attempt}: ${e.message}`);
-        await sleep(1200 * attempt);
+        await sleep(1500 * attempt);
         return this.send(file, meta, attempt + 1);
       }
       throw e;
@@ -183,6 +184,7 @@ class Session {
 
     try {
       if (this.stream) {
+        this.stream.removeAllListeners('error');
         this.stream.unpipe(this.ws);
         this.stream.destroy();
       }
@@ -190,10 +192,11 @@ class Session {
 
     await new Promise(r => {
       if (!this.ws) return r();
+      this.ws.removeAllListeners('error');
       this.ws.end();
       this.ws.once('finish', r);
       this.ws.once('error', r);
-      setTimeout(r, 5000);
+      setTimeout(r, 6000);
     });
 
     this.stream = null;
@@ -230,6 +233,7 @@ class App {
     this.down = false;
     this.lock = false;
     this.fail = 0;
+    this.lastJoin = 0;
     this.started = Date.now();
     this.timers = [];
     this.stats = { joins: 0, records: 0 };
@@ -257,30 +261,34 @@ class App {
   watch() {
     this.client.on('voiceStateUpdate', async (o, n) => {
       if (this.down) return;
-      const id = n.id || o.id;
-      if (id === this.client.user.id) {
-        if (n.channelId !== C.CHANNEL) {
-          L.w('left target → rejoin');
-          await sleep(C.REJOIN_BASE_MS);
-          await this.join();
+      try {
+        const id = n.id || o.id;
+        if (id === this.client.user.id) {
+          if (n.channelId !== C.CHANNEL) {
+            L.w('left target → rejoin');
+            await sleep(C.REJOIN_BASE_MS);
+            await this.join();
+          }
+          return;
         }
-        return;
-      }
 
-      const was = o.channelId === C.CHANNEL;
-      const now = n.channelId === C.CHANNEL;
+        const was = o.channelId === C.CHANNEL;
+        const now = n.channelId === C.CHANNEL;
 
-      if (!was && now) {
-        if (n.member?.user?.bot) return;
-        await this.open(id, n.member?.user?.tag || id);
-      } else if (was && !now) {
-        await this.close(id);
+        if (!was && now) {
+          if (n.member?.user?.bot) return;
+          await this.open(id, n.member?.user?.tag || id);
+        } else if (was && !now) {
+          await this.close(id);
+        }
+      } catch (e) {
+        L.e('voiceStateUpdate:', e.message);
       }
     });
   }
 
   async open(id, tag) {
-    if (this.map.has(id) || !this.conn?.receiver) return;
+    if (this.map.has(id) || !this.conn?.receiver || this.down) return;
     const s = new Session(id, tag, this.conn.receiver, this.q, this.hook);
     this.map.set(id, s);
     this.stats.records++;
@@ -296,12 +304,19 @@ class App {
     const s = this.map.get(id);
     if (!s) return;
     this.map.delete(id);
-    await s.stop();
+    try {
+      await s.stop();
+    } catch (e) {
+      L.e(`close ${id}: ${e.message}`);
+    }
   }
 
   async join() {
     if (this.lock || this.down) return;
+    const now = Date.now();
+    if (now - this.lastJoin < C.JOIN_COOLDOWN_MS) return;
     this.lock = true;
+    this.lastJoin = now;
 
     try {
       const g = this.client.guilds.cache.get(C.GUILD);
@@ -325,7 +340,7 @@ class App {
 
       const pending = [...this.map.entries()];
       this.map.clear();
-      for (const [, s] of pending) await s.stop();
+      await Promise.allSettled(pending.map(([, s]) => s.stop()));
 
       this.conn = await this.client.voice.joinChannel(ch, {
         selfMute: true,
@@ -356,7 +371,7 @@ class App {
   }
 
   async keep() {
-    if (this.down) return;
+    if (this.down || this.lock) return;
     if (this.client.user?.voice?.channelId !== C.CHANNEL) {
       L.w('keepalive rejoin');
       await this.join();
@@ -394,13 +409,15 @@ class App {
       this.timers.forEach(clearInterval);
       const pending = [...this.map.entries()];
       this.map.clear();
-      for (const [, s] of pending) await s.stop();
+      await Promise.allSettled(pending.map(([, s]) => s.stop()));
       try {
         this.conn?.disconnect();
       } catch {}
       const end = Date.now() + C.SHUTDOWN_WAIT_MS;
-      while (this.q.size > 0 && Date.now() < end) await sleep(200);
-      this.client.destroy();
+      while (this.q.size > 0 && Date.now() < end) await sleep(250);
+      try {
+        this.client.destroy();
+      } catch {}
       process.exit(0);
     };
     process.on('SIGINT', () => halt('SIGINT'));
