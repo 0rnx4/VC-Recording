@@ -16,7 +16,7 @@ Discord ボイスチャンネル連続録音セルフボット（高性能・本
 npm install
 ```
 
-環境変数を設定（または `index.js` を直接編集）：
+環境変数を設定（必須。コードへの直書きは不可）：
 
 ```bash
 export DISCORD_TOKEN="ユーザートークン"
@@ -33,6 +33,7 @@ export LOG_LEVEL=info          # debug | info | warn | error
 export MIN_DURATION_S=2
 export MAX_SESSION_MS=21600000 # 6時間
 export UPLOAD_CONCURRENCY=2
+export RECORDINGS_DIR=./recordings
 ```
 
 ## 起動
@@ -41,15 +42,24 @@ export UPLOAD_CONCURRENCY=2
 npm start
 ```
 
+必須の環境変数が1つでも欠けていると、ログインせずに理由を表示して終了する。
+
 ## 動作概要
 
-- 指定VCに常駐（キック・移動されても自動再参加）
+- 指定VCに常駐（キック・移動されても自動再参加、再試行はループ＋指数バックオフ）
 - 通常ユーザーが入室した瞬間に連続録音開始
 - 退室した瞬間に録音終了 → MP3化 → Webhook送信
+- MP3が約24MBを超える場合は約9分ごとに分割して送信
+- 送信に失敗したMP3は `recordings/` に残し、パスをログに出す（PCMは削除）
 - ボットおよび自分自身は録音対象外
-- 参加失敗時は指数バックオフで再試行
+- 録音中・変換待ちの一時PCMファイルは自動掃除の対象外
 - 古い一時PCMファイルを自動削除
 - SIGINT / SIGTERM で安全に終了
+
+## セキュリティ注意
+
+- 旧版は Webhook URL がコードに直書きされていた。**その Webhook は漏洩済みとして削除し、新しく発行し直すこと。** コードから消しても Git 履歴には残る。
+- トークンと Webhook URL は環境変数でのみ渡し、リポジトリに含めない（`.env` は `.gitignore` 済み）。
 
 ## 注意
 

@@ -9,41 +9,68 @@ const { tmpdir, freemem, totalmem } = require('os');
 const FormData = require('form-data');
 const axios = require('axios');
 
+const envStr = (k, d) => {
+  const v = process.env[k];
+  return v == null || v === '' ? d : v;
+};
+const envInt = (k, d, min, max) => {
+  const n = Number(process.env[k]);
+  if (!Number.isFinite(n)) return d;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+};
+
 const C = Object.freeze({
-  TOKEN: 'YOUR_USER_TOKEN_HERE',
-  GUILD: 'YOUR_GUILD_ID',
-  CHANNEL: 'YOUR_VC_CHANNEL_ID',
-  WEBHOOK: 'https://discord.com/api/webhooks/1576960826928140440/B_yS0zzGbDxYSociBd3EHoXm1TTwN4fpEvCHVWYJKsiSjIDBWwaGhvVpHJDai3e17dDY',
-  DIR: join(__dirname, 'recordings'),
+  TOKEN: envStr('DISCORD_TOKEN', ''),
+  GUILD: envStr('GUILD_ID', ''),
+  CHANNEL: envStr('CHANNEL_ID', ''),
+  WEBHOOK: envStr('WEBHOOK_URL', ''),
+  DIR: envStr('RECORDINGS_DIR', join(__dirname, 'recordings')),
   TMP: join(tmpdir(), 'dvc-rec'),
-  BITRATE: '192k',
-  UPLOAD_CONCURRENCY: 2,
+  BITRATE: envStr('BITRATE', '192k'),
+  UPLOAD_CONCURRENCY: envInt('UPLOAD_CONCURRENCY', 2, 1, 8),
   REJOIN_BASE_MS: 1500,
   REJOIN_MAX_MS: 60000,
   KEEPALIVE_MS: 10000,
   HEALTH_MS: 60000,
   SHUTDOWN_WAIT_MS: 45000,
-  MIN_DURATION_S: 2,
-  MAX_SESSION_MS: 21600000,
+  MIN_DURATION_S: envInt('MIN_DURATION_S', 2, 0, 3600),
+  MAX_SESSION_MS: envInt('MAX_SESSION_MS', 21600000, 60000, 86400000),
   AUTO_CLEAN_TMP_MS: 600000,
   RETRY_UPLOAD: 4,
   JOIN_COOLDOWN_MS: 2500,
-  LOG: 'info',
+  MAX_UPLOAD_BYTES: 24 << 20,
+  SPLIT_SEGMENT_S: 540,
+  LOG: envStr('LOG_LEVEL', 'info').toLowerCase(),
 });
+
+const missing = [];
+if (!C.TOKEN) missing.push('DISCORD_TOKEN');
+if (!C.GUILD) missing.push('GUILD_ID');
+if (!C.CHANNEL) missing.push('CHANNEL_ID');
+if (!C.WEBHOOK) missing.push('WEBHOOK_URL');
+if (missing.length) {
+  console.error('Missing required env: ' + missing.join(', '));
+  process.exit(1);
+}
+if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(C.WEBHOOK)) {
+  console.error('WEBHOOK_URL is not a Discord webhook URL');
+  process.exit(1);
+}
 
 const LV = { debug: 0, info: 1, warn: 2, error: 3 };
 const lv = LV[C.LOG] ?? 1;
+const t = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const L = {
   d: (...a) => lv <= 0 && console.debug('[' + t() + '] D', ...a),
   i: (...a) => lv <= 1 && console.info('[' + t() + '] I', ...a),
   w: (...a) => lv <= 2 && console.warn('[' + t() + '] W', ...a),
   e: (...a) => lv <= 3 && console.error('[' + t() + '] E', ...a),
 };
-const t = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ensure = p => mkdir(p, { recursive: true });
 const uid = id => id + '_' + Date.now() + '_' + process.hrtime.bigint().toString(36);
 const fmt = s => (s < 60 ? s + 's' : Math.floor(s / 60) + 'm' + (s % 60 ? (s % 60) + 's' : ''));
+const PROTECTED = new Set();
 
 class Queue {
   constructor(n) {
@@ -95,12 +122,15 @@ class Hook {
       if (meta.tag) lines.push('User: **' + meta.tag + '**');
       else if (meta.userId) lines.push('User: <@' + meta.userId + '>');
       if (meta.sec != null) lines.push('Duration: `' + fmt(meta.sec) + '`');
+      if (meta.part) lines.push('Part: `' + meta.part + '`');
       lines.push('File: `' + name + '`');
       form.append('content', lines.join('\n'));
       form.append('file', createReadStream(file), { filename: name, contentType: 'audio/mpeg' });
       const res = await this.http.post(this.url, form, { headers: form.getHeaders() });
       return res.status;
     } catch (e) {
+      const status = e && e.response && e.response.status;
+      if (status && status >= 400 && status < 500 && status !== 429) throw e;
       if (attempt < C.RETRY_UPLOAD) {
         L.w('upload retry ' + attempt + ': ' + e.message);
         await sleep(1500 * attempt);
@@ -111,21 +141,32 @@ class Hook {
   }
 }
 
-function toMp3(pcm, mp3) {
+function runFfmpeg(args) {
   return new Promise(function (ok, no) {
-    const p = spawn(
-      'ffmpeg',
-      ['-hide_banner', '-loglevel', 'error', '-y', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', pcm, '-c:a', 'libmp3lame', '-b:a', C.BITRATE, '-q:a', '0', '-compression_level', '0', mp3],
-      { stdio: ['ignore', 'ignore', 'pipe'] }
-    );
+    const p = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let err = '';
-    p.stderr.on('data', function (d) { err += d; });
+    p.stderr.on('data', function (d) { err = (err + d).slice(-1000); });
     p.on('close', function (c) {
-      if (c === 0) ok(mp3);
+      if (c === 0) ok();
       else no(new Error('ffmpeg ' + c + ': ' + err.slice(-300)));
     });
     p.on('error', no);
   });
+}
+
+function toMp3(pcm, mp3) {
+  return runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', pcm, '-c:a', 'libmp3lame', '-b:a', C.BITRATE, mp3]).then(() => mp3);
+}
+
+async function splitMp3(mp3) {
+  const base = mp3.slice(0, -4);
+  const pattern = base + '_part%03d.mp3';
+  await runFfmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-i', mp3, '-f', 'segment', '-segment_time', String(C.SPLIT_SEGMENT_S), '-c', 'copy', pattern]);
+  const dir = C.DIR;
+  const prefix = basename(base) + '_part';
+  const files = (await readdir(dir)).filter(f => f.startsWith(prefix) && f.endsWith('.mp3')).sort();
+  if (!files.length) throw new Error('split produced no parts');
+  return files.map(f => join(dir, f));
 }
 
 class Session {
@@ -145,6 +186,7 @@ class Session {
 
   async start() {
     this.pcm = join(C.TMP, uid(this.id) + '.pcm');
+    PROTECTED.add(this.pcm);
     this.t0 = Date.now();
     await ensure(C.TMP);
     await ensure(C.DIR);
@@ -152,7 +194,6 @@ class Session {
     this.stream = this.rx.createStream(this.id, {
       mode: 'pcm',
       end: 'manual',
-      paddingSilence: true,
     });
     this.ws = createWriteStream(this.pcm, { highWaterMark: 2 << 20 });
     this.stream.pipe(this.ws);
@@ -185,39 +226,61 @@ class Session {
     try {
       if (this.stream) {
         this.stream.removeAllListeners('error');
-        this.stream.unpipe(this.ws);
+        if (this.ws) this.stream.unpipe(this.ws);
         this.stream.destroy();
       }
     } catch (e) {}
 
     await new Promise(r => {
-      if (!this.ws) return r();
+      if (!this.ws || this.ws.writableEnded || this.ws.destroyed) return r();
+      let to = setTimeout(() => { to = null; r(); }, 6000);
+      const done = () => { if (to) { clearTimeout(to); to = null; } r(); };
       this.ws.removeAllListeners('error');
+      this.ws.once('finish', done);
+      this.ws.once('error', done);
+      this.ws.once('close', done);
       this.ws.end();
-      this.ws.once('finish', r);
-      this.ws.once('error', r);
-      setTimeout(r, 6000);
     });
 
     this.stream = null;
     this.ws = null;
 
+    if (!this.pcm) { PROTECTED.delete(this.pcm); return; }
+
     if (sec < C.MIN_DURATION_S) {
       await unlink(this.pcm).catch(function () {});
+      PROTECTED.delete(this.pcm);
       return;
     }
 
     L.i('REC end ' + (this.tag || this.id) + ' (' + fmt(sec) + ')');
     const mp3 = join(C.DIR, basename(this.pcm, '.pcm') + '.mp3');
+    const pcm = this.pcm;
 
     await this.q.add(async () => {
+      let parts = [];
       try {
-        await toMp3(this.pcm, mp3);
-        const st = await this.hook.send(mp3, { userId: this.id, tag: this.tag, sec });
-        L.i('UP ' + st + ' ' + basename(mp3));
-        await Promise.allSettled([unlink(this.pcm), unlink(mp3)]);
+        await toMp3(pcm, mp3);
+        const st0 = await stat(mp3);
+        if (st0.size <= C.MAX_UPLOAD_BYTES) {
+          const st = await this.hook.send(mp3, { userId: this.id, tag: this.tag, sec });
+          L.i('UP ' + st + ' ' + basename(mp3));
+          await unlink(mp3).catch(function () {});
+        } else {
+          parts = await splitMp3(mp3);
+          L.w('split ' + basename(mp3) + ' -> ' + parts.length + ' parts');
+          for (let i = 0; i < parts.length; i++) {
+            const st = await this.hook.send(parts[i], { userId: this.id, tag: this.tag, sec, part: (i + 1) + '/' + parts.length });
+            L.i('UP ' + st + ' ' + basename(parts[i]));
+          }
+          await Promise.allSettled([unlink(mp3), ...parts.map(p => unlink(p))]);
+          parts = [];
+        }
       } catch (e) {
-        L.e('up ' + this.id + ': ' + e.message);
+        L.e('up ' + this.id + ': ' + e.message + ' (kept local: ' + basename(mp3) + ')');
+      } finally {
+        await unlink(pcm).catch(function () {});
+        PROTECTED.delete(pcm);
       }
     });
   }
@@ -239,6 +302,16 @@ class App {
     this.stats = { joins: 0, records: 0 };
   }
 
+  meVoice() {
+    try {
+      const g = this.client.guilds.cache.get(C.GUILD);
+      const me = g && g.members.cache.get(this.client.user.id);
+      return me ? me.voice : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   async run() {
     this.trap();
     this.client.on('error', e => L.e('client:', e.message));
@@ -250,7 +323,7 @@ class App {
       L.i('ready ' + this.client.user.tag);
       this.watch();
       await this.join();
-      this.timers.push(setInterval(() => this.keep(), C.KEEPALIVE_MS));
+      this.timers.push(setInterval(() => { this.keep().catch(e => L.e('keep:', e.message)); }, C.KEEPALIVE_MS));
       this.timers.push(setInterval(() => this.health(), C.HEALTH_MS));
       this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
     });
@@ -263,7 +336,7 @@ class App {
       if (this.down) return;
       try {
         const id = n.id || o.id;
-        if (id === this.client.user.id) {
+        if (this.client.user && id === this.client.user.id) {
           if (n.channelId !== C.CHANNEL) {
             L.w('left target -> rejoin');
             await sleep(C.REJOIN_BASE_MS);
@@ -296,6 +369,7 @@ class App {
       await s.start();
     } catch (e) {
       this.map.delete(id);
+      if (s.pcm) PROTECTED.delete(s.pcm);
       L.e('open ' + id + ': ' + e.message);
     }
   }
@@ -313,71 +387,83 @@ class App {
 
   async join() {
     if (this.lock || this.down) return;
-    const now = Date.now();
-    if (now - this.lastJoin < C.JOIN_COOLDOWN_MS) return;
     this.lock = true;
-    this.lastJoin = now;
-
     try {
-      const g = this.client.guilds.cache.get(C.GUILD);
-      if (!g) throw new Error('guild ' + C.GUILD);
-      const ch = g.channels.cache.get(C.CHANNEL);
-      if (!ch || ch.type !== 'GUILD_VOICE') throw new Error('vc ' + C.CHANNEL);
+      while (!this.down) {
+        const wait = C.JOIN_COOLDOWN_MS - (Date.now() - this.lastJoin);
+        if (wait > 0) await sleep(wait);
+        if (this.down) break;
+        this.lastJoin = Date.now();
+        try {
+          const g = this.client.guilds.cache.get(C.GUILD);
+          if (!g) throw new Error('guild ' + C.GUILD);
+          const ch = g.channels.cache.get(C.CHANNEL);
+          if (!ch || (ch.type !== 'GUILD_VOICE' && ch.type !== 'GUILD_STAGE_VOICE')) throw new Error('vc ' + C.CHANNEL);
 
-      if (this.client.user.voice && this.client.user.voice.channelId === C.CHANNEL && this.conn) {
-        await this.sync(ch);
-        this.fail = 0;
-        this.lock = false;
-        return;
+          const v = this.meVoice();
+          if (v && v.channelId === C.CHANNEL && this.conn) {
+            await this.sync(ch);
+            this.fail = 0;
+            return;
+          }
+
+          if (this.conn) {
+            try { this.conn.disconnect(); } catch (e) {}
+            this.conn = null;
+          }
+
+          const pending = [...this.map.entries()];
+          this.map.clear();
+          await Promise.allSettled(pending.map(function (pair) { return pair[1].stop(); }));
+
+          this.conn = await this.client.voice.joinChannel(ch, {
+            selfMute: true,
+            selfDeaf: false,
+            selfVideo: false,
+          });
+          this.stats.joins++;
+          L.i('hold ' + ch.name + ' (#' + this.stats.joins + ')');
+          this.fail = 0;
+          await this.sync(ch);
+          return;
+        } catch (e) {
+          this.fail++;
+          const delay = Math.min(C.REJOIN_BASE_MS * Math.pow(2, Math.min(this.fail, 6)), C.REJOIN_MAX_MS);
+          L.e('join #' + this.fail + ': ' + e.message + ' -> ' + delay + 'ms');
+          await sleep(delay);
+        }
       }
-
-      if (this.conn) {
-        try { this.conn.disconnect(); } catch (e) {}
-        this.conn = null;
-      }
-
-      const pending = [...this.map.entries()];
-      this.map.clear();
-      await Promise.allSettled(pending.map(function (pair) { return pair[1].stop(); }));
-
-      this.conn = await this.client.voice.joinChannel(ch, {
-        selfMute: true,
-        selfDeaf: false,
-        selfVideo: false,
-      });
-      this.stats.joins++;
-      L.i('hold ' + ch.name + ' (#' + this.stats.joins + ')');
-      this.fail = 0;
-      await this.sync(ch);
-    } catch (e) {
-      this.fail++;
-      const delay = Math.min(C.REJOIN_BASE_MS * Math.pow(2, Math.min(this.fail, 6)), C.REJOIN_MAX_MS);
-      L.e('join #' + this.fail + ': ' + e.message + ' -> ' + delay + 'ms');
-      await sleep(delay);
+    } finally {
       this.lock = false;
-      if (!this.down) await this.join();
-      return;
     }
-    this.lock = false;
   }
 
   async sync(ch) {
+    const present = new Set();
     for (const [id, m] of ch.members) {
-      if (id === this.client.user.id || (m.user && m.user.bot)) continue;
+      if (this.client.user && id === this.client.user.id) continue;
+      if (m.user && m.user.bot) continue;
+      present.add(id);
       if (!this.map.has(id)) await this.open(id, (m.user && m.user.tag) || id);
+    }
+    for (const id of [...this.map.keys()]) {
+      if (!present.has(id)) await this.close(id);
     }
   }
 
   async keep() {
     if (this.down || this.lock) return;
-    if (!this.client.user.voice || this.client.user.voice.channelId !== C.CHANNEL) {
+    const v = this.meVoice();
+    if (!v || v.channelId !== C.CHANNEL) {
       L.w('keepalive rejoin');
       await this.join();
     }
   }
 
   health() {
-    const inVc = this.client.user.voice && this.client.user.voice.channelId === C.CHANNEL;
+    if (!this.client.user) return;
+    const v = this.meVoice();
+    const inVc = !!(v && v.channelId === C.CHANNEL);
     const mem = Math.round((totalmem() - freemem()) / 1048576);
     const up = Math.round((Date.now() - this.started) / 1000);
     L.d('health in=' + inVc + ' sess=' + this.map.size + ' q=' + this.q.size + ' mem=' + mem + 'MB up=' + fmt(up) + ' joins=' + this.stats.joins + ' recs=' + this.stats.records + ' fail=' + this.fail);
@@ -390,6 +476,7 @@ class App {
       for (const f of files) {
         if (!f.endsWith('.pcm')) continue;
         const p = join(C.TMP, f);
+        if (PROTECTED.has(p)) continue;
         const st = await stat(p).catch(function () { return null; });
         if (st && now - st.mtimeMs > C.AUTO_CLEAN_TMP_MS) {
           await unlink(p).catch(function () {});
@@ -419,7 +506,6 @@ class App {
     process.on('unhandledRejection', e => L.e('reject:', (e && e.message) || e));
     process.on('uncaughtException', e => {
       L.e('uncaught:', e.message);
-      process.exit(1);
     });
   }
 }
