@@ -17,19 +17,17 @@ const C = Object.freeze({
   DIR: join(__dirname, 'recordings'),
   TMP: join(tmpdir(), 'dvc-rec'),
   BITRATE: process.env.BITRATE || '192k',
-  UPLOAD_CONCURRENCY: +(process.env.UPLOAD_CONCURRENCY || 2),
+  UPLOAD_CONCURRENCY: Math.max(1, +(process.env.UPLOAD_CONCURRENCY || 2)),
   REJOIN_BASE_MS: 1200,
   REJOIN_MAX_MS: 45000,
   KEEPALIVE_MS: 8000,
   HEALTH_MS: 45000,
   SHUTDOWN_WAIT_MS: 30000,
-  MIN_DURATION_S: +(process.env.MIN_DURATION_S || 2),
-  MAX_SESSION_MS: +(process.env.MAX_SESSION_MS || 6 * 60 * 60 * 1000),
-  AUTO_CLEAN_TMP_MS: 10 * 60 * 1000,
+  MIN_DURATION_S: Math.max(0, +(process.env.MIN_DURATION_S || 2)),
+  MAX_SESSION_MS: Math.max(60000, +(process.env.MAX_SESSION_MS || 21600000)),
+  AUTO_CLEAN_TMP_MS: 600000,
   RETRY_UPLOAD: 3,
   LOG: process.env.LOG_LEVEL || 'info',
-  SELF_MUTE: true,
-  SELF_DEAF: false,
 });
 
 const LV = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -42,17 +40,12 @@ const L = {
 };
 const t = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const dir = p => mkdir(p, { recursive: true });
+const ensure = p => mkdir(p, { recursive: true });
 const uid = id => `${id}_${Date.now()}_${process.hrtime.bigint().toString(36)}`;
-const fmt = s => {
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return r ? `${m}m${r}s` : `${m}m`;
-};
+const fmt = s => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60 ? (s % 60) + 's' : ''}`);
 
 class Queue {
-  constructor(n = C.UPLOAD_CONCURRENCY) {
+  constructor(n) {
     this.n = n;
     this.r = 0;
     this.q = [];
@@ -106,18 +99,13 @@ class Hook {
           .filter(Boolean)
           .join('\n')
       );
-      form.append('file', createReadStream(file), {
-        filename: name,
-        contentType: 'audio/mpeg',
-      });
-      const { status } = await this.http.post(this.url, form, {
-        headers: form.getHeaders(),
-      });
+      form.append('file', createReadStream(file), { filename: name, contentType: 'audio/mpeg' });
+      const { status } = await this.http.post(this.url, form, { headers: form.getHeaders() });
       return status;
     } catch (e) {
       if (attempt < C.RETRY_UPLOAD) {
-        L.w(`upload retry ${attempt}/${C.RETRY_UPLOAD}: ${e.message}`);
-        await sleep(1000 * attempt);
+        L.w(`upload retry ${attempt}: ${e.message}`);
+        await sleep(1200 * attempt);
         return this.send(file, meta, attempt + 1);
       }
       throw e;
@@ -129,34 +117,12 @@ function toMp3(pcm, mp3) {
   return new Promise((ok, no) => {
     const p = spawn(
       'ffmpeg',
-      [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-f',
-        's16le',
-        '-ar',
-        '48000',
-        '-ac',
-        '2',
-        '-i',
-        pcm,
-        '-c:a',
-        'libmp3lame',
-        '-b:a',
-        C.BITRATE,
-        '-q:a',
-        '0',
-        '-compression_level',
-        '0',
-        mp3,
-      ],
+      ['-hide_banner', '-loglevel', 'error', '-y', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', pcm, '-c:a', 'libmp3lame', '-b:a', C.BITRATE, '-q:a', '0', '-compression_level', '0', mp3],
       { stdio: ['ignore', 'ignore', 'pipe'] }
     );
     let err = '';
     p.stderr.on('data', d => (err += d));
-    p.on('close', c => (c === 0 ? ok(mp3) : no(new Error(`ffmpeg ${c}: ${err.slice(-400)}`))));
+    p.on('close', c => (c === 0 ? ok(mp3) : no(new Error(`ffmpeg ${c}: ${err.slice(-300)}`))));
     p.on('error', no);
   });
 }
@@ -179,8 +145,8 @@ class Session {
   async start() {
     this.pcm = join(C.TMP, `${uid(this.id)}.pcm`);
     this.t0 = Date.now();
-    await dir(C.TMP);
-    await dir(C.DIR);
+    await ensure(C.TMP);
+    await ensure(C.DIR);
 
     this.stream = this.rx.createStream(this.id, {
       mode: 'pcm',
@@ -189,12 +155,16 @@ class Session {
     });
     this.ws = createWriteStream(this.pcm, { highWaterMark: 2 << 20 });
     this.stream.pipe(this.ws);
+
     this.stream.on('error', e => {
-      if (!this.done) L.e(`stream ${this.id}:`, e.message);
+      if (!this.done) L.e(`stream ${this.id}: ${e.message}`);
+    });
+    this.ws.on('error', e => {
+      if (!this.done) L.e(`write ${this.id}: ${e.message}`);
     });
 
     this.timer = setTimeout(() => {
-      L.w(`session max ${this.tag || this.id}`);
+      L.w(`max session ${this.tag || this.id}`);
       this.stop().catch(() => {});
     }, C.MAX_SESSION_MS);
 
@@ -204,12 +174,18 @@ class Session {
   async stop() {
     if (this.done) return;
     this.done = true;
-    if (this.timer) clearTimeout(this.timer);
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
 
     const sec = Math.round((Date.now() - this.t0) / 1000);
 
     try {
-      this.stream?.destroy();
+      if (this.stream) {
+        this.stream.unpipe(this.ws);
+        this.stream.destroy();
+      }
     } catch {}
 
     await new Promise(r => {
@@ -217,8 +193,11 @@ class Session {
       this.ws.end();
       this.ws.once('finish', r);
       this.ws.once('error', r);
-      setTimeout(r, 4000);
+      setTimeout(r, 5000);
     });
+
+    this.stream = null;
+    this.ws = null;
 
     if (sec < C.MIN_DURATION_S) {
       await unlink(this.pcm).catch(() => {});
@@ -231,15 +210,11 @@ class Session {
     await this.q.add(async () => {
       try {
         await toMp3(this.pcm, mp3);
-        const st = await this.hook.send(mp3, {
-          userId: this.id,
-          tag: this.tag,
-          sec,
-        });
+        const st = await this.hook.send(mp3, { userId: this.id, tag: this.tag, sec });
         L.i(`UP ${st} ${basename(mp3)}`);
         await Promise.allSettled([unlink(this.pcm), unlink(mp3)]);
       } catch (e) {
-        L.e(`up ${this.id}:`, e.message);
+        L.e(`up ${this.id}: ${e.message}`);
       }
     });
   }
@@ -249,7 +224,7 @@ class App {
   constructor() {
     this.client = new Client({ checkUpdate: false });
     this.conn = null;
-    this.q = new Queue();
+    this.q = new Queue(C.UPLOAD_CONCURRENCY);
     this.hook = new Hook(C.WEBHOOK);
     this.map = new Map();
     this.down = false;
@@ -257,7 +232,7 @@ class App {
     this.fail = 0;
     this.started = Date.now();
     this.timers = [];
-    this.stats = { joins: 0, records: 0, uploads: 0 };
+    this.stats = { joins: 0, records: 0 };
   }
 
   async run() {
@@ -268,7 +243,7 @@ class App {
     this.client.on('reconnecting', () => L.i('gateway reconnecting'));
 
     this.client.once('ready', async () => {
-      L.i(`ready ${this.client.user.tag} | target ${C.CHANNEL}`);
+      L.i(`ready ${this.client.user.tag}`);
       this.watch();
       await this.join();
       this.timers.push(setInterval(() => this.keep(), C.KEEPALIVE_MS));
@@ -283,11 +258,9 @@ class App {
     this.client.on('voiceStateUpdate', async (o, n) => {
       if (this.down) return;
       const id = n.id || o.id;
-      const me = id === this.client.user.id;
-
-      if (me) {
+      if (id === this.client.user.id) {
         if (n.channelId !== C.CHANNEL) {
-          L.w('kicked/moved → rejoin');
+          L.w('left target → rejoin');
           await sleep(C.REJOIN_BASE_MS);
           await this.join();
         }
@@ -311,7 +284,12 @@ class App {
     const s = new Session(id, tag, this.conn.receiver, this.q, this.hook);
     this.map.set(id, s);
     this.stats.records++;
-    await s.start();
+    try {
+      await s.start();
+    } catch (e) {
+      this.map.delete(id);
+      L.e(`open ${id}: ${e.message}`);
+    }
   }
 
   async close(id) {
@@ -345,18 +323,17 @@ class App {
         this.conn = null;
       }
 
-      for (const [id, s] of this.map) {
-        await s.stop();
-        this.map.delete(id);
-      }
+      const pending = [...this.map.entries()];
+      this.map.clear();
+      for (const [, s] of pending) await s.stop();
 
       this.conn = await this.client.voice.joinChannel(ch, {
-        selfMute: C.SELF_MUTE,
-        selfDeaf: C.SELF_DEAF,
+        selfMute: true,
+        selfDeaf: false,
         selfVideo: false,
       });
       this.stats.joins++;
-      L.i(`hold ${ch.name} (joins=${this.stats.joins})`);
+      L.i(`hold ${ch.name} (#${this.stats.joins})`);
       this.fail = 0;
       await this.sync(ch);
     } catch (e) {
@@ -388,11 +365,9 @@ class App {
 
   health() {
     const inVc = this.client.user?.voice?.channelId === C.CHANNEL;
-    const mem = Math.round((totalmem() - freemem()) / 1024 / 1024);
+    const mem = Math.round((totalmem() - freemem()) / 1048576);
     const up = Math.round((Date.now() - this.started) / 1000);
-    L.d(
-      `health in=${inVc} sess=${this.map.size} q=${this.q.size} mem=${mem}MB up=${fmt(up)} joins=${this.stats.joins} recs=${this.stats.records} fail=${this.fail}`
-    );
+    L.d(`health in=${inVc} sess=${this.map.size} q=${this.q.size} mem=${mem}MB up=${fmt(up)} joins=${this.stats.joins} recs=${this.stats.records} fail=${this.fail}`);
   }
 
   async cleanTmp() {
@@ -417,18 +392,14 @@ class App {
       this.down = true;
       L.i(`halt ${sig}`);
       this.timers.forEach(clearInterval);
-
-      for (const [id, s] of this.map) {
-        await s.stop();
-        this.map.delete(id);
-      }
+      const pending = [...this.map.entries()];
+      this.map.clear();
+      for (const [, s] of pending) await s.stop();
       try {
         this.conn?.disconnect();
       } catch {}
-
       const end = Date.now() + C.SHUTDOWN_WAIT_MS;
       while (this.q.size > 0 && Date.now() < end) await sleep(200);
-
       this.client.destroy();
       process.exit(0);
     };
@@ -444,8 +415,8 @@ class App {
 
 (async () => {
   try {
-    await dir(C.DIR);
-    await dir(C.TMP);
+    await ensure(C.DIR);
+    await ensure(C.TMP);
     await new App().run();
   } catch (e) {
     L.e('fatal:', e.message);
