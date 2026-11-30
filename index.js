@@ -1,24 +1,10 @@
 'use strict';
 
-const { createWriteStream, createReadStream, readFileSync, existsSync } = require('fs');
+const { createWriteStream, createReadStream } = require('fs');
 const { mkdir, unlink, readdir, stat } = require('fs/promises');
 const { join, basename } = require('path');
 const { spawn } = require('child_process');
 const { tmpdir, freemem, totalmem } = require('os');
-
-(function loadDotEnv() {
-  try {
-    const p = join(__dirname, '.env');
-    if (!existsSync(p)) return;
-    for (const line of readFileSync(p, 'utf8').split(/\r?\n/)) {
-      const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
-      if (!m || process.env[m[1]] != null) continue;
-      let v = m[2];
-      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-      process.env[m[1]] = v;
-    }
-  } catch (e) {}
-})();
 
 (function checkOpus() {
   for (const name of ['@discordjs/opus', 'node-opus', 'opusscript']) {
@@ -32,87 +18,81 @@ const { Client } = require('discord.js-selfbot-v13');
 const FormData = require('form-data');
 const axios = require('axios');
 
-const envStr = (k, d) => {
-  const v = process.env[k];
-  return v == null || v === '' ? d : v;
+const CONFIG = {
+  TOKEN: '',
+  GUILD: '',
+  CHANNEL: '',
+  WEBHOOK: '',
+  BITRATE: '192k',
+  LOG_LEVEL: 'info',
+  MIN_DURATION_S: 2,
+  MAX_SESSION_MS: 21600000,
+  UPLOAD_CONCURRENCY: 2,
 };
-const envAny = (keys, d) => {
-  for (const k of keys) {
-    const v = process.env[k];
-    if (v != null && v !== '') return v;
-  }
-  return d;
-};
-const envInt = (k, d, min, max) => {
-  const n = Number(process.env[k]);
-  if (!Number.isFinite(n)) return d;
-  return Math.min(max, Math.max(min, Math.floor(n)));
-};
+
 const cleanToken = raw => {
-  if (!raw) {
-    try {
-      const p = join(__dirname, 'token.txt');
-      if (existsSync(p)) raw = readFileSync(p, 'utf8').split(/\r?\n/)[0];
-    } catch (e) {}
-  }
   if (!raw) return '';
   let v = String(raw).trim();
   if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
   v = v.replace(/^(Bot|Bearer)\s+/i, '').replace(/\s+/g, '');
   return v;
 };
-const idFrom = (keys, isGuild) => {
-  let raw = envAny(keys, '');
+const idFrom = (raw, isGuild) => {
   const url = String(raw || '').match(/channels\/(\d{17,20})\/(\d{17,20})/);
   if (url) return isGuild ? url[1] : url[2];
   if (!raw) return '';
   const m = String(raw).match(/\d{17,20}/);
   return m ? m[0] : String(raw).trim();
 };
+const clampInt = (v, d, min, max) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return d;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+};
 
 const C = Object.freeze({
-  TOKEN: cleanToken(envAny(['DISCORD_TOKEN', 'USER_TOKEN', 'TOKEN'], '')),
-  GUILD: idFrom(['GUILD_ID', 'SERVER_ID'], true),
-  CHANNEL: idFrom(['CHANNEL_ID', 'VC_CHANNEL_ID', 'VOICE_CHANNEL_ID'], false),
-  WEBHOOK: envAny(['WEBHOOK_URL', 'WEBHOOK'], '').trim(),
-  DIR: envStr('RECORDINGS_DIR', join(__dirname, 'recordings')),
+  TOKEN: cleanToken(CONFIG.TOKEN),
+  GUILD: idFrom(CONFIG.GUILD, true),
+  CHANNEL: idFrom(CONFIG.CHANNEL, false),
+  WEBHOOK: String(CONFIG.WEBHOOK || '').trim(),
+  DIR: join(__dirname, 'recordings'),
   TMP: join(tmpdir(), 'dvc-rec'),
-  BITRATE: envStr('BITRATE', '192k'),
-  UPLOAD_CONCURRENCY: envInt('UPLOAD_CONCURRENCY', 2, 1, 8),
+  BITRATE: String(CONFIG.BITRATE || '192k'),
+  UPLOAD_CONCURRENCY: clampInt(CONFIG.UPLOAD_CONCURRENCY, 2, 1, 8),
   REJOIN_BASE_MS: 1500,
   REJOIN_MAX_MS: 60000,
   KEEPALIVE_MS: 10000,
   HEALTH_MS: 60000,
   SHUTDOWN_WAIT_MS: 45000,
-  MIN_DURATION_S: envInt('MIN_DURATION_S', 2, 0, 3600),
-  MAX_SESSION_MS: envInt('MAX_SESSION_MS', 21600000, 60000, 86400000),
+  MIN_DURATION_S: clampInt(CONFIG.MIN_DURATION_S, 2, 0, 3600),
+  MAX_SESSION_MS: clampInt(CONFIG.MAX_SESSION_MS, 21600000, 60000, 86400000),
   AUTO_CLEAN_TMP_MS: 600000,
   RETRY_UPLOAD: 4,
   JOIN_COOLDOWN_MS: 2500,
   MAX_UPLOAD_BYTES: 24 << 20,
   SPLIT_SEGMENT_S: 540,
-  LOG: envStr('LOG_LEVEL', 'info').toLowerCase(),
+  LOG: String(CONFIG.LOG_LEVEL || 'info').toLowerCase(),
 });
 
 const missing = [];
-if (!C.TOKEN) missing.push('DISCORD_TOKEN');
-if (!C.GUILD) missing.push('GUILD_ID');
-if (!C.CHANNEL) missing.push('CHANNEL_ID');
-if (!C.WEBHOOK) missing.push('WEBHOOK_URL');
+if (!C.TOKEN) missing.push('TOKEN');
+if (!C.GUILD) missing.push('GUILD');
+if (!C.CHANNEL) missing.push('CHANNEL');
+if (!C.WEBHOOK) missing.push('WEBHOOK');
 if (missing.length) {
-  console.error('Missing required env: ' + missing.join(', '));
+  console.error('index.js at the top: CONFIG is empty: ' + missing.join(', ') + ' - fill them in and restart');
   process.exit(1);
 }
 if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(C.WEBHOOK)) {
-  console.error('WEBHOOK_URL is not a Discord webhook URL');
+  console.error('CONFIG.WEBHOOK is not a Discord webhook URL');
   process.exit(1);
 }
 if (!/^\d{17,20}$/.test(C.GUILD) || !/^\d{17,20}$/.test(C.CHANNEL)) {
-  console.error('GUILD_ID / CHANNEL_ID must be 17-20 digit IDs (a channel URL is also accepted)');
+  console.error('CONFIG.GUILD / CONFIG.CHANNEL must be 17-20 digit IDs (a channel URL is also accepted)');
   process.exit(1);
 }
 if (C.TOKEN.length < 24 || /YOUR_|example|password/i.test(C.TOKEN)) {
-  console.error('DISCORD_TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
+  console.error('CONFIG.TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
   process.exit(1);
 }
 
@@ -171,6 +151,10 @@ class Hook {
       maxRedirects: 0,
     });
   }
+  async sendText(text) {
+    const res = await this.http.post(this.url, { content: text });
+    return res.status;
+  }
   async send(file, meta, attempt) {
     if (!meta) meta = {};
     if (!attempt) attempt = 1;
@@ -189,20 +173,30 @@ class Hook {
       return res.status;
     } catch (e) {
       const status = e && e.response && e.response.status;
-      if (status && status >= 400 && status < 500 && status !== 429) throw e;
+      const body = e && e.response && e.response.data ? String(typeof e.response.data === 'string' ? e.response.data : JSON.stringify(e.response.data)).slice(0, 200) : '';
+      const detail = 'webhook HTTP ' + (status || '?') + (body ? ' ' + body : '') + ': ' + e.message;
+      if (status === 404) {
+        e.message = detail + ' (webhook deleted or wrong URL - reissue it and fix CONFIG.WEBHOOK)';
+        throw e;
+      }
+      if (status && status >= 400 && status < 500 && status !== 429) { e.message = detail; throw e; }
       if (attempt < C.RETRY_UPLOAD) {
-        L.w('upload retry ' + attempt + ': ' + e.message);
+        L.w('upload retry ' + attempt + ': ' + detail);
         await sleep(1500 * attempt);
         return this.send(file, meta, attempt + 1);
       }
+      e.message = detail;
       throw e;
     }
   }
 }
 
+let FFMPEG = 'ffmpeg';
+try { FFMPEG = require('ffmpeg-static') || 'ffmpeg'; } catch (e) {}
+
 function runFfmpeg(args) {
   return new Promise(function (ok, no) {
-    const p = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const p = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let err = '';
     p.stderr.on('data', function (d) { err = (err + d).slice(-1000); });
     p.on('close', function (c) {
@@ -253,7 +247,10 @@ class Session {
     this.stream = this.rx.createStream(this.id, {
       mode: 'pcm',
       end: 'manual',
+      paddingSilence: true,
     });
+    this.bytes = 0;
+    this.stream.on('data', d => { this.bytes += d.length; });
     this.ws = createWriteStream(this.pcm, { highWaterMark: 2 << 20 });
     this.stream.pipe(this.ws);
 
@@ -312,7 +309,14 @@ class Session {
       return;
     }
 
-    L.i('REC end ' + (this.tag || this.id) + ' (' + fmt(sec) + ')');
+    const pcmBytes = this.bytes || 0;
+    L.i('REC end ' + (this.tag || this.id) + ' (' + fmt(sec) + ', pcm ' + pcmBytes + 'B)');
+    if (pcmBytes < 9600) {
+      L.w('no audio received from ' + (this.tag || this.id) + ' - nothing to upload (user never spoke, or opus/SSRC failed)');
+      await unlink(this.pcm).catch(function () {});
+      PROTECTED.delete(this.pcm);
+      return;
+    }
     const mp3 = join(C.DIR, basename(this.pcm, '.pcm') + '.mp3');
     const pcm = this.pcm;
 
@@ -321,6 +325,7 @@ class Session {
       try {
         await toMp3(pcm, mp3);
         const st0 = await stat(mp3);
+        L.i('MP3 ' + basename(mp3) + ' ' + st0.size + 'B -> webhook');
         if (st0.size <= C.MAX_UPLOAD_BYTES) {
           const st = await this.hook.send(mp3, { userId: this.id, tag: this.tag, sec });
           L.i('UP ' + st + ' ' + basename(mp3));
@@ -380,6 +385,13 @@ class App {
 
     this.client.once('ready', async () => {
       L.i('ready ' + this.client.user.tag);
+      try {
+        const st = await this.hook.sendText('VC Recorder started: ' + this.client.user.tag);
+        L.i('webhook test OK ' + st);
+      } catch (e) {
+        const status = e && e.response && e.response.status;
+        L.e('webhook test FAILED HTTP ' + (status || '?') + ': ' + e.message + ' - recordings will NOT arrive until CONFIG.WEBHOOK is fixed');
+      }
       this.watch();
       await this.join();
       this.timers.push(setInterval(() => { this.keep().catch(e => L.e('keep:', e.message)); }, C.KEEPALIVE_MS));
