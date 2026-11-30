@@ -1,11 +1,11 @@
 'use strict';
 
 const { Client } = require('discord.js-selfbot-v13');
-const { createWriteStream, createReadStream } = require('fs');
-const { mkdir, unlink } = require('fs/promises');
+const { createWriteStream, createReadStream, existsSync } = require('fs');
+const { mkdir, unlink, stat, readdir } = require('fs/promises');
 const { join, basename } = require('path');
 const { spawn } = require('child_process');
-const { tmpdir } = require('os');
+const { tmpdir, freemem, totalmem } = require('os');
 const FormData = require('form-data');
 const axios = require('axios');
 
@@ -16,13 +16,16 @@ const C = Object.freeze({
   WEBHOOK: process.env.WEBHOOK_URL || 'https://discord.com/api/webhooks/1576960826928140440/B_yS0zzGbDxYSociBd3EHoXm1TTwN4fpEvCHVWYJKsiSjIDBWwaGhvVpHJDai3e17dDY',
   DIR: join(__dirname, 'recordings'),
   TMP: join(tmpdir(), 'dvc-rec'),
-  BITRATE: '128k',
+  BITRATE: '192k',
   UPLOAD_CONCURRENCY: 2,
-  REJOIN_MS: 2500,
-  KEEPALIVE_MS: 12000,
-  HEALTH_MS: 30000,
-  SHUTDOWN_WAIT_MS: 18000,
-  MIN_DURATION_S: 1,
+  REJOIN_BASE_MS: 1500,
+  REJOIN_MAX_MS: 30000,
+  KEEPALIVE_MS: 10000,
+  HEALTH_MS: 60000,
+  SHUTDOWN_WAIT_MS: 25000,
+  MIN_DURATION_S: 2,
+  MAX_SESSION_MS: 6 * 60 * 60 * 1000,
+  DISK_MIN_MB: 200,
   LOG: process.env.LOG_LEVEL || 'info',
 });
 
@@ -74,25 +77,22 @@ class Hook {
   constructor(url) {
     this.url = url;
     this.http = axios.create({
-      timeout: 40000,
-      maxContentLength: 48 << 20,
-      maxBodyLength: 48 << 20,
+      timeout: 60000,
+      maxContentLength: 50 << 20,
+      maxBodyLength: 50 << 20,
+      maxRedirects: 0,
     });
   }
   async send(file, meta = {}) {
     const form = new FormData();
     const name = basename(file);
-    form.append(
-      'content',
-      [
-        '**録音完了**',
-        meta.userId && `User: <@${meta.userId}>`,
-        meta.sec != null && `Duration: ~${meta.sec}s`,
-        `File: \`${name}\`,
-      ]
-        .filter(Boolean)
-        .join('\n')
-    );
+    const lines = [
+      '**録音完了**',
+      meta.tag ? `User: ${meta.tag}` : meta.userId ? `User: <@${meta.userId}>` : null,
+      meta.sec != null ? `Duration: ${meta.sec}s` : null,
+      `File: \`${name}\`,
+    ].filter(Boolean);
+    form.append('content', lines.join('\n'));
     form.append('file', createReadStream(file), {
       filename: name,
       contentType: 'audio/mpeg',
@@ -108,19 +108,33 @@ function toMp3(pcm, mp3) {
   return new Promise((ok, no) => {
     const p = spawn(
       'ffmpeg',
-      ['-y', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', pcm, '-c:a', 'libmp3lame', '-b:a', C.BITRATE, '-q:a', '2', mp3],
+      [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-y',
+        '-f', 's16le',
+        '-ar', '48000',
+        '-ac', '2',
+        '-i', pcm,
+        '-c:a', 'libmp3lame',
+        '-b:a', C.BITRATE,
+        '-q:a', '0',
+        '-compression_level', '0',
+        mp3,
+      ],
       { stdio: ['ignore', 'ignore', 'pipe'] }
     );
     let err = '';
     p.stderr.on('data', d => (err += d));
-    p.on('close', c => (c === 0 ? ok(mp3) : no(new Error(`ffmpeg ${c}: ${err.slice(-300)}`))));
+    p.on('close', c => (c === 0 ? ok(mp3) : no(new Error(`ffmpeg ${c}: ${err.slice(-400)}`))));
     p.on('error', no);
   });
 }
 
 class Session {
-  constructor(userId, receiver, queue, hook) {
+  constructor(userId, tag, receiver, queue, hook) {
     this.id = userId;
+    this.tag = tag;
     this.rx = receiver;
     this.q = queue;
     this.hook = hook;
@@ -129,6 +143,7 @@ class Session {
     this.pcm = null;
     this.t0 = 0;
     this.done = false;
+    this.timer = null;
   }
 
   async start() {
@@ -142,17 +157,25 @@ class Session {
       end: 'manual',
       paddingSilence: true,
     });
-    this.ws = createWriteStream(this.pcm);
+    this.ws = createWriteStream(this.pcm, { highWaterMark: 1 << 20 });
     this.stream.pipe(this.ws);
     this.stream.on('error', e => {
       if (!this.done) L.e(`stream ${this.id}:`, e.message);
     });
-    L.i(`REC start ${this.id}`);
+
+    this.timer = setTimeout(() => {
+      L.w(`session timeout ${this.id}`);
+      this.stop().catch(() => {});
+    }, C.MAX_SESSION_MS);
+
+    L.i(`REC start ${this.tag || this.id}`);
   }
 
   async stop() {
     if (this.done) return;
     this.done = true;
+    if (this.timer) clearTimeout(this.timer);
+
     const sec = Math.round((Date.now() - this.t0) / 1000);
 
     try {
@@ -164,6 +187,7 @@ class Session {
       this.ws.end();
       this.ws.once('finish', r);
       this.ws.once('error', r);
+      setTimeout(r, 3000);
     });
 
     if (sec < C.MIN_DURATION_S) {
@@ -171,13 +195,17 @@ class Session {
       return;
     }
 
-    L.i(`REC end ${this.id} (${sec}s)`);
+    L.i(`REC end ${this.tag || this.id} (${sec}s)`);
     const mp3 = join(C.DIR, `${basename(this.pcm, '.pcm')}.mp3`);
 
     await this.q.add(async () => {
       try {
         await toMp3(this.pcm, mp3);
-        const st = await this.hook.send(mp3, { userId: this.id, sec });
+        const st = await this.hook.send(mp3, {
+          userId: this.id,
+          tag: this.tag,
+          sec,
+        });
         L.i(`UP ${st} ${basename(mp3)}`);
         await Promise.allSettled([unlink(this.pcm), unlink(mp3)]);
       } catch (e) {
@@ -196,6 +224,7 @@ class App {
     this.map = new Map();
     this.down = false;
     this.lock = false;
+    this.fail = 0;
     this.timers = [];
   }
 
@@ -203,21 +232,15 @@ class App {
     this.trap();
     this.client.on('error', e => L.e('client:', e.message));
     this.client.on('warn', m => L.w('client:', m));
+    this.client.on('disconnect', () => L.w('gateway disconnect'));
+    this.client.on('reconnecting', () => L.i('gateway reconnecting'));
 
     this.client.once('ready', async () => {
       L.i(`ready ${this.client.user.tag}`);
       this.watch();
       await this.join();
       this.timers.push(setInterval(() => this.keep(), C.KEEPALIVE_MS));
-      this.timers.push(
-        setInterval(
-          () =>
-            L.d(
-              `health in=${this.client.user?.voice?.channelId === C.CHANNEL} sess=${this.map.size} q=${this.q.size}`
-            ),
-          C.HEALTH_MS
-        )
-      );
+      this.timers.push(setInterval(() => this.health(), C.HEALTH_MS));
     });
 
     await this.client.login(C.TOKEN);
@@ -232,7 +255,7 @@ class App {
       if (me) {
         if (n.channelId !== C.CHANNEL) {
           L.w('kicked/moved → rejoin');
-          await sleep(C.REJOIN_MS);
+          await sleep(C.REJOIN_BASE_MS);
           await this.join();
         }
         return;
@@ -243,16 +266,16 @@ class App {
 
       if (!was && now) {
         if (n.member?.user?.bot) return;
-        await this.open(id);
+        await this.open(id, n.member?.user?.tag || id);
       } else if (was && !now) {
         await this.close(id);
       }
     });
   }
 
-  async open(id) {
+  async open(id, tag) {
     if (this.map.has(id) || !this.conn?.receiver) return;
-    const s = new Session(id, this.conn.receiver, this.q, this.hook);
+    const s = new Session(id, tag, this.conn.receiver, this.q, this.hook);
     this.map.set(id, s);
     await s.start();
   }
@@ -276,6 +299,7 @@ class App {
 
       if (this.client.user.voice?.channelId === C.CHANNEL && this.conn) {
         await this.sync(ch);
+        this.fail = 0;
         this.lock = false;
         return;
       }
@@ -298,10 +322,13 @@ class App {
         selfVideo: false,
       });
       L.i(`hold ${ch.name}`);
+      this.fail = 0;
       await this.sync(ch);
     } catch (e) {
-      L.e('join:', e.message);
-      await sleep(C.REJOIN_MS);
+      this.fail++;
+      const delay = Math.min(C.REJOIN_BASE_MS * 2 ** Math.min(this.fail, 5), C.REJOIN_MAX_MS);
+      L.e(`join (${this.fail}): ${e.message} → retry ${delay}ms`);
+      await sleep(delay);
       this.lock = false;
       if (!this.down) await this.join();
       return;
@@ -312,7 +339,7 @@ class App {
   async sync(ch) {
     for (const [id, m] of ch.members) {
       if (id === this.client.user.id || m.user?.bot) continue;
-      if (!this.map.has(id)) await this.open(id);
+      if (!this.map.has(id)) await this.open(id, m.user?.tag || id);
     }
   }
 
@@ -322,6 +349,12 @@ class App {
       L.w('keepalive rejoin');
       await this.join();
     }
+  }
+
+  health() {
+    const inVc = this.client.user?.voice?.channelId === C.CHANNEL;
+    const mem = Math.round((totalmem() - freemem()) / 1024 / 1024);
+    L.d(`health in=${inVc} sess=${this.map.size} q=${this.q.size} mem=${mem}MB fail=${this.fail}`);
   }
 
   trap() {
@@ -340,14 +373,18 @@ class App {
       } catch {}
 
       const end = Date.now() + C.SHUTDOWN_WAIT_MS;
-      while (this.q.size > 0 && Date.now() < end) await sleep(150);
+      while (this.q.size > 0 && Date.now() < end) await sleep(200);
 
       this.client.destroy();
       process.exit(0);
     };
     process.on('SIGINT', () => halt('SIGINT'));
     process.on('SIGTERM', () => halt('SIGTERM'));
-    process.on('unhandledRejection', e => L.e('reject:', e));
+    process.on('unhandledRejection', e => L.e('reject:', e?.message || e));
+    process.on('uncaughtException', e => {
+      L.e('uncaught:', e.message);
+      process.exit(1);
+    });
   }
 }
 
