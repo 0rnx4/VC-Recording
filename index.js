@@ -555,9 +555,11 @@ class App {
           if (!ch || (ch.type !== 'GUILD_VOICE' && ch.type !== 'GUILD_STAGE_VOICE')) throw new Error('vc ' + C.CHANNEL);
 
           const v = this.meVoice();
-          if (v && v.channelId === C.CHANNEL && this.conn && this.conn.status === 0) {
+          if (v && v.channelId === C.CHANNEL && this.conn) {
             await this.sync(ch);
             this.fail = 0;
+            this.joinedAt = Date.now();
+            this.badKeep = 0;
             return;
           }
 
@@ -576,12 +578,16 @@ class App {
             selfVideo: false,
           });
           this.conn.on('speaking', (user, speaking) => {
-            if (!user || !speaking) return;
-            const s = this.map.get(user.id);
-            if (s) s.spoke = true;
-            L.i('speaking ' + (user.tag || user.id));
+            if (!speaking) return;
+            if (user && user.id) {
+              const s = this.map.get(user.id);
+              if (s) s.spoke = true;
+            }
+            L.i('speaking ' + (user ? (user.tag || user.id) : '(uncached user)'));
           });
           this.stats.joins++;
+          this.joinedAt = Date.now();
+          this.badKeep = 0;
           L.i('hold ' + ch.name + ' (#' + this.stats.joins + ')');
           this.fail = 0;
           await this.sync(ch);
@@ -615,11 +621,20 @@ class App {
 
   async keep() {
     if (this.down || this.lock) return;
+    if (this.joinedAt && Date.now() - this.joinedAt < 30000) return;
     const v = this.meVoice();
-    if (!v || v.channelId !== C.CHANNEL || !this.conn || this.conn.status !== 0) {
-      L.w('keepalive rejoin');
-      await this.join();
+    const inChan = !!(v && v.channelId === C.CHANNEL);
+    const connDead = !this.conn || this.conn.status === 4;
+    if (inChan && !connDead) {
+      this.badKeep = 0;
+      return;
     }
+    this.badKeep = (this.badKeep || 0) + 1;
+    L.w('keepalive bad check #' + this.badKeep + ' (voice=' + (v ? v.channelId : 'null') + ', conn=' + (this.conn ? this.conn.status : 'null') + ')');
+    if (this.badKeep < 2) return;
+    this.badKeep = 0;
+    L.w('keepalive rejoin');
+    await this.join();
   }
 
   health() {
