@@ -498,7 +498,7 @@ class App {
   }
 
   async open(id, tag, userObj) {
-    if (this.map.has(id) || !this.conn || !this.conn.receiver || this.down) return;
+    if (this.map.has(id) || !this.conn || !this.conn.receiver || this.conn.status !== 0 || this.down) return;
     const s = new Session(id, tag, this.conn.receiver, this.q, this.hook, userObj);
     s.onTimeout = async () => {
       await this.close(id);
@@ -555,11 +555,15 @@ class App {
           if (!ch || (ch.type !== 'GUILD_VOICE' && ch.type !== 'GUILD_STAGE_VOICE')) throw new Error('vc ' + C.CHANNEL);
 
           const v = this.meVoice();
-          if (v && v.channelId === C.CHANNEL && this.conn) {
+          if (v && v.channelId === C.CHANNEL && this.conn && this.conn.status === 0) {
             await this.sync(ch);
             this.fail = 0;
             this.joinedAt = Date.now();
             this.badKeep = 0;
+            return;
+          }
+          if (this.conn && this.conn.status !== 4) {
+            L.d('join wait: conn status=' + this.conn.status);
             return;
           }
 
@@ -576,6 +580,14 @@ class App {
             selfMute: true,
             selfDeaf: false,
             selfVideo: false,
+          });
+          const conn = this.conn;
+          conn.on('disconnect', () => {
+            L.w('voice connection disconnected');
+            if (this.conn === conn) this.conn = null;
+          });
+          conn.on('error', e => {
+            L.e('voice connection error: ' + ((e && e.message) || e));
           });
           this.conn.on('speaking', (user, speaking) => {
             if (!speaking) return;
@@ -622,6 +634,19 @@ class App {
   async keep() {
     if (this.down || this.lock) return;
     if (this.joinedAt && Date.now() - this.joinedAt < 30000) return;
+    if (this.conn && this.conn.status === 3) {
+      if (!this.reconnectSince) this.reconnectSince = Date.now();
+      else if (Date.now() - this.reconnectSince > 90000) {
+        L.w('conn stuck reconnecting -> force rejoin');
+        this.reconnectSince = 0;
+        try { this.conn.disconnect(); } catch (e) {}
+        this.conn = null;
+        await this.join();
+        return;
+      }
+    } else {
+      this.reconnectSince = 0;
+    }
     const v = this.meVoice();
     const inChan = !!(v && v.channelId === C.CHANNEL);
     const connDead = !this.conn || this.conn.status === 4;
