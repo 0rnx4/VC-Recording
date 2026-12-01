@@ -24,7 +24,7 @@ const CONFIG = {
   WEBHOOK: '',
   LOG_LEVEL: 'info',
   MIN_DURATION_S: 2,
-  MAX_SESSION_MS: 21600000,
+  MAX_SESSION_MS: 300000,
   UPLOAD_CONCURRENCY: 2,
 };
 
@@ -281,7 +281,7 @@ class Session {
   }
 
   async start() {
-    this.pcm = join(C.TMP, uid(this.id) + '.pcm');
+    if (!this.pcm) this.pcm = join(C.TMP, uid(this.id) + '.pcm');
     PROTECTED.add(this.pcm);
     this.t0 = Date.now();
     await ensure(C.TMP);
@@ -414,6 +414,9 @@ class App {
     this.started = Date.now();
     this.timers = [];
     this.stats = { joins: 0, records: 0 };
+    this.expectSelfLeaveUntil = 0;
+    this.badCycles = 0;
+    this.skipRejoinUntil = 0;
   }
 
   meVoice() {
@@ -475,6 +478,7 @@ class App {
         const id = n.id || o.id;
         if (this.client.user && id === this.client.user.id) {
           if (n.channelId !== C.CHANNEL) {
+            if (Date.now() < this.expectSelfLeaveUntil) return;
             L.w('left target -> rejoin');
             await sleep(C.REJOIN_BASE_MS);
             await this.join();
@@ -556,38 +560,76 @@ class App {
 
           const v = this.meVoice();
           if (v && v.channelId === C.CHANNEL && this.conn && this.conn.status === 0) {
+            L.i('join skip: already connected');
             await this.sync(ch);
             this.fail = 0;
-            this.joinedAt = Date.now();
             this.badKeep = 0;
             return;
           }
           if (this.conn && this.conn.status !== 4) {
-            L.d('join wait: conn status=' + this.conn.status);
-            return;
+            const st0 = this.conn.status;
+            L.w('join wait: conn status=' + st0 + ' (mid-transition), waiting up to 20s to settle');
+            let settled = false;
+            for (let i = 0; i < 40; i++) {
+              await sleep(500);
+              if (!this.conn || this.conn.status === 4) { settled = true; break; }
+              if (this.conn.status === 0) break;
+            }
+            if (this.conn && this.conn.status === 0) {
+              L.i('join wait: settled connected');
+              await this.sync(ch);
+              this.fail = 0;
+              this.badKeep = 0;
+              return;
+            }
+            if (!settled) L.w('join wait: still status=' + (this.conn ? this.conn.status : 'null') + ' after 20s - forcing replace');
+            else L.w('join wait: settled disconnected (was ' + st0 + ') - replacing');
           }
 
           if (this.conn) {
+            this.expectSelfLeaveUntil = Date.now() + 10000;
             try { this.conn.disconnect(); } catch (e) {}
             this.conn = null;
           }
 
-          const pending = [...this.map.entries()];
-          this.map.clear();
-          await Promise.allSettled(pending.map(function (pair) { return pair[1].stop(); }));
-
-          this.conn = await this.client.voice.joinChannel(ch, {
-            selfMute: true,
-            selfDeaf: false,
-            selfVideo: false,
-          });
-          const conn = this.conn;
+          let conn;
+          try {
+            conn = await Promise.race([
+              this.client.voice.joinChannel(ch, {
+                selfMute: true,
+                selfDeaf: false,
+                selfVideo: false,
+              }),
+              sleep(25000).then(() => { throw new Error('joinChannel timeout 25s'); }),
+            ]);
+          } catch (e) {
+            if (/timeout 25s/.test(e.message)) {
+              L.e('joinChannel timed out (voice WS/UDP never became ready) - forcing disconnect and retry');
+              try { const mc = this.client.voice && this.client.voice.connection; if (mc) mc.disconnect(); } catch (err) {}
+              this.conn = null;
+            }
+            throw e;
+          }
+          this.conn = conn;
           conn.on('disconnect', () => {
             L.w('voice connection disconnected');
             if (this.conn === conn) this.conn = null;
           });
           conn.on('error', e => {
             L.e('voice connection error: ' + ((e && e.message) || e));
+          });
+          conn.on('failed', e => {
+            L.e('voice connection failed: ' + ((e && e.message) || e));
+            if (this.conn === conn) this.conn = null;
+          });
+          conn.on('reconnecting', () => {
+            L.w('voice connection reconnecting (library auto-reconnect)');
+          });
+          conn.on('authenticated', () => {
+            L.i('voice authenticated');
+          });
+          conn.once('ready', () => {
+            L.i('voice ready');
           });
           this.conn.on('speaking', (user, speaking) => {
             if (!speaking) return;
@@ -600,8 +642,14 @@ class App {
           this.stats.joins++;
           this.joinedAt = Date.now();
           this.badKeep = 0;
+          this.badCycles = 0;
           L.i('hold ' + ch.name + ' (#' + this.stats.joins + ')');
           this.fail = 0;
+          const stale = [...this.map.values()];
+          if (stale.length) {
+            this.map.clear();
+            Promise.allSettled(stale.map(function (s) { return s.stop(); })).catch(function () {});
+          }
           await this.sync(ch);
           return;
         } catch (e) {
@@ -639,6 +687,7 @@ class App {
       else if (Date.now() - this.reconnectSince > 90000) {
         L.w('conn stuck reconnecting -> force rejoin');
         this.reconnectSince = 0;
+        this.expectSelfLeaveUntil = Date.now() + 10000;
         try { this.conn.disconnect(); } catch (e) {}
         this.conn = null;
         await this.join();
@@ -647,17 +696,33 @@ class App {
     } else {
       this.reconnectSince = 0;
     }
+    if (this.skipRejoinUntil && Date.now() < this.skipRejoinUntil) return;
     const v = this.meVoice();
     const inChan = !!(v && v.channelId === C.CHANNEL);
     const connDead = !this.conn || this.conn.status === 4;
     if (inChan && !connDead) {
       this.badKeep = 0;
+      this.badCycles = 0;
+      if (this.conn.status === 0) {
+        try {
+          const g = this.client.guilds.cache.get(C.GUILD);
+          const ch = g && g.channels.cache.get(C.CHANNEL);
+          if (ch) await this.sync(ch);
+        } catch (e) {}
+      }
       return;
     }
     this.badKeep = (this.badKeep || 0) + 1;
     L.w('keepalive bad check #' + this.badKeep + ' (voice=' + (v ? v.channelId : 'null') + ', conn=' + (this.conn ? this.conn.status : 'null') + ')');
     if (this.badKeep < 2) return;
     this.badKeep = 0;
+    this.badCycles = (this.badCycles || 0) + 1;
+    if (this.badCycles >= 5) {
+      this.badCycles = 0;
+      this.skipRejoinUntil = Date.now() + 60000;
+      L.w('voice leg failing: 5 rejoin cycles dead (gateway in-channel, voice conn DISCONNECTED) - backing off 60s; if this repeats, Katabump->Discord voice UDP is blocked, code cannot fix that');
+      return;
+    }
     L.w('keepalive rejoin');
     await this.join();
   }
@@ -684,6 +749,19 @@ class App {
           await unlink(p).catch(function () {});
           L.d('clean ' + f);
         }
+      }
+    } catch (e) {}
+    try {
+      const files = await readdir(C.DIR);
+      let bytes = 0;
+      let count = 0;
+      for (const f of files) {
+        if (!f.endsWith('.wav')) continue;
+        const st = await stat(join(C.DIR, f)).catch(function () { return null; });
+        if (st) { bytes += st.size; count++; }
+      }
+      if (bytes > 300 << 20) {
+        L.w('recordings dir holds ' + count + ' failed-upload wav files (' + Math.round(bytes / 1048576) + 'MB) - download or delete them before the disk fills');
       }
     } catch (e) {}
   }
