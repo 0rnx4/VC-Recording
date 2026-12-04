@@ -17,19 +17,6 @@ const { Client } = require('discord.js-selfbot-v13');
 const FormData = require('form-data');
 const axios = require('axios');
 
-const CONFIG = {
-  TOKEN: '',
-  GUILD: '',
-  CHANNEL: '',
-  WEBHOOK: '',
-  ACCOUNTS: [
-  ],
-  LOG_LEVEL: 'info',
-  MIN_DURATION_S: 2,
-  MAX_SESSION_MS: 300000,
-  UPLOAD_CONCURRENCY: 2,
-};
-
 const cleanToken = raw => {
   if (!raw) return '';
   let v = String(raw).replace(/^\uFEFF/, '').trim();
@@ -56,23 +43,7 @@ const clampInt = (v, d, min, max) => {
   return Math.min(max, Math.max(min, Math.floor(n)));
 };
 
-const C = Object.freeze({
-  DIR: join(__dirname, 'recordings'),
-  TMP: join(tmpdir(), 'dvc-rec'),
-  UPLOAD_CONCURRENCY: clampInt(CONFIG.UPLOAD_CONCURRENCY, 2, 1, 8),
-  REJOIN_BASE_MS: 1500,
-  REJOIN_MAX_MS: 60000,
-  KEEPALIVE_MS: 10000,
-  HEALTH_MS: 60000,
-  SHUTDOWN_WAIT_MS: 45000,
-  MIN_DURATION_S: clampInt(CONFIG.MIN_DURATION_S, 2, 0, 3600),
-  MAX_SESSION_MS: clampInt(CONFIG.MAX_SESSION_MS, 300000, 60000, 86400000),
-  AUTO_CLEAN_TMP_MS: 600000,
-  RETRY_UPLOAD: 4,
-  JOIN_COOLDOWN_MS: 2500,
-  MAX_UPLOAD_BYTES: 24 << 20,
-  LOG: String(CONFIG.LOG_LEVEL || 'info').toLowerCase(),
-});
+
 
 const BACKUP_FILE = join(__dirname, 'config-backup.json');
 
@@ -118,7 +89,7 @@ function parseConfigTxt(text) {
     const kv = line.match(/^([A-Za-z_]+)\s*=\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1].toUpperCase();
-    if (key === 'TOKEN' || key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK') cur[key] = kv[2].split(' #')[0].trim();
+    if (key === 'TOKEN' || key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK' || key === 'LOG_LEVEL' || key === 'MIN_DURATION_S' || key === 'MAX_SESSION_MS' || key === 'UPLOAD_CONCURRENCY') cur[key] = kv[2].split(' #')[0].trim();
   }
   return { base, sections: sections.filter(Boolean) };
 }
@@ -136,41 +107,64 @@ function parseTokenTxt(text) {
   return out;
 }
 
+const FILE_CFG = (() => {
+  const text = readSecretFile(CONFIG_FILE);
+  if (text == null) return { base: {}, sections: [] };
+  const parsed = parseConfigTxt(text);
+  console.info('loaded config.txt (base + ' + parsed.sections.length + ' section(s))');
+  return parsed;
+})();
+
+const FILE_TOKENS = (() => {
+  const text = readSecretFile(TOKEN_FILE);
+  if (text == null) return [];
+  const tokens = parseTokenTxt(text);
+  if (tokens.length) console.info('loaded token.txt (' + tokens.length + ' token(s))');
+  return tokens;
+})();
+
+const SETTINGS = {
+  LOG_LEVEL: FILE_CFG.base.LOG_LEVEL || 'info',
+  MIN_DURATION_S: FILE_CFG.base.MIN_DURATION_S,
+  MAX_SESSION_MS: FILE_CFG.base.MAX_SESSION_MS,
+  UPLOAD_CONCURRENCY: FILE_CFG.base.UPLOAD_CONCURRENCY,
+};
+
+const C = Object.freeze({
+  DIR: join(__dirname, 'recordings'),
+  TMP: join(tmpdir(), 'dvc-rec'),
+  UPLOAD_CONCURRENCY: clampInt(SETTINGS.UPLOAD_CONCURRENCY, 2, 1, 8),
+  REJOIN_BASE_MS: 1500,
+  REJOIN_MAX_MS: 60000,
+  KEEPALIVE_MS: 10000,
+  HEALTH_MS: 60000,
+  SHUTDOWN_WAIT_MS: 45000,
+  MIN_DURATION_S: clampInt(SETTINGS.MIN_DURATION_S, 2, 0, 3600),
+  MAX_SESSION_MS: clampInt(SETTINGS.MAX_SESSION_MS, 300000, 60000, 86400000),
+  AUTO_CLEAN_TMP_MS: 600000,
+  RETRY_UPLOAD: 4,
+  JOIN_COOLDOWN_MS: 2500,
+  MAX_UPLOAD_BYTES: 24 << 20,
+  LOG: String(SETTINGS.LOG_LEVEL || 'info').toLowerCase(),
+});
+
 function collectAccounts() {
   const out = [];
-  const pushRaw = a => {
-    const c = cleanAccount(a);
+  const pushCleaned = c => {
     if (c && (c.token || c.guild || c.channel || c.webhook)) out.push(c);
   };
-  let base = cleanAccount(CONFIG) || { token: '', guild: '', channel: '', webhook: '' };
-
-  if (Array.isArray(CONFIG.ACCOUNTS)) {
-    for (const a of CONFIG.ACCOUNTS) pushRaw(a);
-  }
-
-  const cfgText = readSecretFile(CONFIG_FILE);
-  if (cfgText != null) {
-    const parsed = parseConfigTxt(cfgText);
-    const fileBase = cleanAccount(parsed.base);
-    if (fileBase && (fileBase.token || fileBase.guild || fileBase.channel || fileBase.webhook)) {
-      for (const k of ['token', 'guild', 'channel', 'webhook']) {
-        if (fileBase[k]) base[k] = fileBase[k];
-      }
-      if (fileBase.token) out.push(fileBase);
+  const base = { token: '', guild: '', channel: '', webhook: '' };
+  const fileBase = cleanAccount(FILE_CFG.base);
+  if (fileBase) {
+    for (const k of ['token', 'guild', 'channel', 'webhook']) {
+      if (fileBase[k]) base[k] = fileBase[k];
     }
-    for (const s of parsed.sections) pushRaw(s);
-    console.info('loaded config.txt (base + ' + parsed.sections.length + ' section(s))');
+    if (fileBase.token) out.push(fileBase);
   }
-
-  pushRaw(CONFIG);
-
-  const tokText = readSecretFile(TOKEN_FILE);
-  if (tokText != null) {
-    const tokens = parseTokenTxt(tokText);
-    for (const tk of tokens) pushRaw({ TOKEN: tk, GUILD: base.guild, CHANNEL: base.channel, WEBHOOK: base.webhook });
-    if (tokens.length) console.info('loaded token.txt (' + tokens.length + ' token(s))');
+  for (const s of FILE_CFG.sections) pushCleaned(cleanAccount(s));
+  for (const tk of FILE_TOKENS) {
+    pushCleaned(cleanAccount({ TOKEN: tk, GUILD: base.guild, CHANNEL: base.channel, WEBHOOK: base.webhook }));
   }
-
   for (const c of out) {
     if (!c.guild) c.guild = base.guild || '';
     if (!c.channel) c.channel = base.channel || '';
@@ -185,7 +179,7 @@ function resolveAccounts() {
   const out = [];
   for (const c of src) {
     if (c.token && seen.has(c.token)) {
-      console.warn('duplicate token skipped: the same token is listed more than once (CONFIG / config.txt / token.txt)');
+      console.warn('duplicate token skipped: the same token is listed more than once (config.txt / token.txt)');
       continue;
     }
     if (c.token) seen.add(c.token);
@@ -244,7 +238,7 @@ function resolveAccountsWithRestore() {
 
 function validateAccounts(accounts) {
   if (!accounts.length || !accounts.some(a => a.token || a.guild || a.channel || a.webhook)) {
-    console.error('no account config found: fill CONFIG in index.js, or place token.txt / config.txt next to index.js (no local backup config-backup.json was found to restore from)');
+    console.error('no account config found: write TOKEN/GUILD/CHANNEL/WEBHOOK in config.txt, or tokens in token.txt, next to index.js (no local backup config-backup.json was found to restore from)');
     process.exit(1);
   }
   for (const a of accounts) {
@@ -254,23 +248,23 @@ function validateAccounts(accounts) {
     if (!a.channel) missing.push('CHANNEL');
     if (!a.webhook) missing.push('WEBHOOK');
     if (missing.length) {
-      console.error('CONFIG account ' + a.label + ' is incomplete: ' + missing.join(', ') + ' - fill them in and restart');
+      console.error('account ' + a.label + ' is incomplete: ' + missing.join(', ') + ' - fill them in and restart');
       process.exit(1);
     }
     if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(a.webhook)) {
-      console.error('CONFIG account ' + a.label + ': WEBHOOK is not a Discord webhook URL');
+      console.error('account ' + a.label + ': WEBHOOK is not a Discord webhook URL');
       process.exit(1);
     }
     if (!/^\d{17,20}$/.test(a.guild) || !/^\d{17,20}$/.test(a.channel)) {
-      console.error('CONFIG account ' + a.label + ': GUILD / CHANNEL must be 17-20 digit IDs (a channel URL is also accepted)');
+      console.error('account ' + a.label + ': GUILD / CHANNEL must be 17-20 digit IDs (a channel URL is also accepted)');
       process.exit(1);
     }
     if (a.token.length < 24 || /YOUR_|example|password/i.test(a.token)) {
-      console.error('CONFIG account ' + a.label + ': TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
+      console.error('account ' + a.label + ': TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
       process.exit(1);
     }
     if (tokenShape(a.token) === 'unknown') {
-      console.warn('CONFIG account ' + a.label + ': token format is unusual (not the standard 3-part or mfa. shape) - login will still be attempted, but if it fails, re-copy the token exactly');
+      console.warn('account ' + a.label + ': token format is unusual (not the standard 3-part or mfa. shape) - login will still be attempted, but if it fails, re-copy the token exactly');
     }
   }
   if (accounts.length > 8) {
@@ -298,6 +292,7 @@ const ensure = p => mkdir(p, { recursive: true });
 const uid = id => id + '_' + Date.now() + '_' + process.hrtime.bigint().toString(36);
 const fmt = s => (s < 60 ? s + 's' : Math.floor(s / 60) + 'm' + (s % 60 ? (s % 60) + 's' : ''));
 const PROTECTED = new Set();
+let lastCleanAt = 0;
 
 class Queue {
   constructor(n) {
@@ -364,7 +359,7 @@ class Hook {
       const body = e && e.response && e.response.data ? String(typeof e.response.data === 'string' ? e.response.data : JSON.stringify(e.response.data)).slice(0, 200) : '';
       const detail = 'webhook HTTP ' + (status || '?') + (body ? ' ' + body : '') + ': ' + e.message;
       if (status === 404) {
-        e.message = detail + ' (webhook deleted or wrong URL - reissue it and fix CONFIG.WEBHOOK)';
+        e.message = detail + ' (webhook deleted or wrong URL - reissue it and fix the WEBHOOK in config.txt)';
         throw e;
       }
       if (status && status >= 400 && status < 500 && status !== 429) { e.message = detail; throw e; }
@@ -653,7 +648,7 @@ class App {
       this.watch();
       this.timers.push(setInterval(() => { this.keep().catch(e => this.log.e('keep:', e.message)); }, C.KEEPALIVE_MS));
       this.timers.push(setInterval(() => this.health(), C.HEALTH_MS));
-      if (this.cleaner) this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
+      this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
       this.join().catch(e => this.log.e('join:', e.message));
     });
 
@@ -947,6 +942,9 @@ class App {
   }
 
   async cleanTmp() {
+    const now0 = Date.now();
+    if (now0 - lastCleanAt < C.AUTO_CLEAN_TMP_MS - 5000) return;
+    lastCleanAt = now0;
     try {
       const files = await readdir(C.TMP);
       const now = Date.now();
@@ -1007,7 +1005,7 @@ function trapAll(apps) {
   });
 }
 
-module.exports = { wavHeader, convertPcmToWav, cleanToken, tokenShape, idFrom, Queue, Hook, Session, App, resolveAccounts, resolveAccountsWithRestore, validateAccounts, loadBackupAccounts, saveBackupAccounts, makeLog, parseTokenTxt, parseConfigTxt, BACKUP_FILE };
+module.exports = { wavHeader, convertPcmToWav, cleanToken, tokenShape, idFrom, Queue, Hook, Session, App, resolveAccounts, resolveAccountsWithRestore, validateAccounts, loadBackupAccounts, saveBackupAccounts, makeLog, parseTokenTxt, parseConfigTxt, BACKUP_FILE, C, SETTINGS };
 
 if (require.main === module) {
   const accounts = resolveAccountsWithRestore();
