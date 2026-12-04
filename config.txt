@@ -1,22 +1,12 @@
-# VC Recorder config
-# このファイルに書く。index.js には何も書かない。
-# GUILD / CHANNEL はIDでも、チャンネルのURLを貼ってもOK。
-
-# ---- 1アカウント目 ----
-TOKEN=
 GUILD=
 CHANNEL=
 WEBHOOK=
+LOG_LEVEL=
+MIN_DURATION_S=
+MAX_SESSION_MS=
+UPLOAD_CONCURRENCY=
 
-# ---- 2アカウント目以降（使う時だけ # を外す） ----
-# [2]
-# TOKEN=
-# GUILD=
-# CHANNEL=
-# WEBHOOK=
-
-# ---- 設定（任意・初期値のままでOK） ----
-# LOG_LEVEL=info
-# MIN_DURATION_S=2
-# MAX_SESSION_MS=300000
-# UPLOAD_CONCURRENCY=2
+[2]
+GUILD=
+CHANNEL=
+WEBHOOK=

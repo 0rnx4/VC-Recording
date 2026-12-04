@@ -1,4 +1,0 @@
-# VC Recorder tokens
-# 1行に1トークンだけ書く（この # の行は無視される）。
-# ここに書いたトークンは、config.txt の共通 GUILD / CHANNEL / WEBHOOK を使う。
-# 口座ごとに接続先を変えたい場合は config.txt の [2] [3] 方式を使うこと。

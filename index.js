@@ -76,6 +76,7 @@ function parseConfigTxt(text) {
   const base = {};
   const sections = [];
   let cur = base;
+  let tokenIgnored = false;
   for (const rawLine of String(text).split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
@@ -89,9 +90,14 @@ function parseConfigTxt(text) {
     const kv = line.match(/^([A-Za-z_]+)\s*=\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1].toUpperCase();
-    if (key === 'TOKEN' || key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK' || key === 'LOG_LEVEL' || key === 'MIN_DURATION_S' || key === 'MAX_SESSION_MS' || key === 'UPLOAD_CONCURRENCY') cur[key] = kv[2].split(' #')[0].trim();
+    const value = kv[2].split(' #')[0].trim();
+    if (key === 'TOKEN') {
+      if (value) tokenIgnored = true;
+      continue;
+    }
+    if (key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK' || key === 'LOG_LEVEL' || key === 'MIN_DURATION_S' || key === 'MAX_SESSION_MS' || key === 'UPLOAD_CONCURRENCY') cur[key] = value;
   }
-  return { base, sections: sections.filter(Boolean) };
+  return { base, sections: sections.filter(Boolean), tokenIgnored };
 }
 
 function parseTokenTxt(text) {
@@ -112,6 +118,7 @@ const FILE_CFG = (() => {
   if (text == null) return { base: {}, sections: [] };
   const parsed = parseConfigTxt(text);
   console.info('loaded config.txt (base + ' + parsed.sections.length + ' section(s))');
+  if (parsed.tokenIgnored) console.warn('TOKEN in config.txt is ignored: tokens belong in token.txt (one per line)');
   return parsed;
 })();
 
@@ -125,9 +132,9 @@ const FILE_TOKENS = (() => {
 
 const SETTINGS = {
   LOG_LEVEL: FILE_CFG.base.LOG_LEVEL || 'info',
-  MIN_DURATION_S: FILE_CFG.base.MIN_DURATION_S,
-  MAX_SESSION_MS: FILE_CFG.base.MAX_SESSION_MS,
-  UPLOAD_CONCURRENCY: FILE_CFG.base.UPLOAD_CONCURRENCY,
+  MIN_DURATION_S: FILE_CFG.base.MIN_DURATION_S || undefined,
+  MAX_SESSION_MS: FILE_CFG.base.MAX_SESSION_MS || undefined,
+  UPLOAD_CONCURRENCY: FILE_CFG.base.UPLOAD_CONCURRENCY || undefined,
 };
 
 const C = Object.freeze({
@@ -150,25 +157,17 @@ const C = Object.freeze({
 
 function collectAccounts() {
   const out = [];
-  const pushCleaned = c => {
-    if (c && (c.token || c.guild || c.channel || c.webhook)) out.push(c);
-  };
-  const base = { token: '', guild: '', channel: '', webhook: '' };
-  const fileBase = cleanAccount(FILE_CFG.base);
-  if (fileBase) {
-    for (const k of ['token', 'guild', 'channel', 'webhook']) {
-      if (fileBase[k]) base[k] = fileBase[k];
-    }
-    if (fileBase.token) out.push(fileBase);
-  }
-  for (const s of FILE_CFG.sections) pushCleaned(cleanAccount(s));
-  for (const tk of FILE_TOKENS) {
-    pushCleaned(cleanAccount({ TOKEN: tk, GUILD: base.guild, CHANNEL: base.channel, WEBHOOK: base.webhook }));
-  }
-  for (const c of out) {
-    if (!c.guild) c.guild = base.guild || '';
-    if (!c.channel) c.channel = base.channel || '';
-    if (!c.webhook) c.webhook = base.webhook || '';
+  const base = cleanAccount(FILE_CFG.base) || { token: '', guild: '', channel: '', webhook: '' };
+  for (let i = 0; i < FILE_TOKENS.length; i++) {
+    const token = cleanToken(FILE_TOKENS[i]);
+    if (!token) continue;
+    const sec = i === 0 ? null : cleanAccount(FILE_CFG.sections[i - 1]);
+    out.push({
+      token,
+      guild: (sec && sec.guild) || base.guild || '',
+      channel: (sec && sec.channel) || base.channel || '',
+      webhook: (sec && sec.webhook) || base.webhook || '',
+    });
   }
   return out;
 }
@@ -238,7 +237,7 @@ function resolveAccountsWithRestore() {
 
 function validateAccounts(accounts) {
   if (!accounts.length || !accounts.some(a => a.token || a.guild || a.channel || a.webhook)) {
-    console.error('no account config found: write TOKEN/GUILD/CHANNEL/WEBHOOK in config.txt, or tokens in token.txt, next to index.js (no local backup config-backup.json was found to restore from)');
+    console.error('no accounts found: write tokens in token.txt (one per line) and GUILD/CHANNEL/WEBHOOK in config.txt, next to index.js (no local backup config-backup.json was found to restore from)');
     process.exit(1);
   }
   for (const a of accounts) {
