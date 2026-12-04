@@ -1,6 +1,6 @@
 'use strict';
 
-const { createWriteStream, createReadStream } = require('fs');
+const { createWriteStream, createReadStream, readFileSync, writeFileSync, chmodSync } = require('fs');
 const { mkdir, unlink, readdir, stat, open } = require('fs/promises');
 const { join, basename } = require('path');
 const { tmpdir, freemem, totalmem } = require('os');
@@ -22,6 +22,8 @@ const CONFIG = {
   GUILD: '',
   CHANNEL: '',
   WEBHOOK: '',
+  ACCOUNTS: [
+  ],
   LOG_LEVEL: 'info',
   MIN_DURATION_S: 2,
   MAX_SESSION_MS: 300000,
@@ -49,10 +51,6 @@ const clampInt = (v, d, min, max) => {
 };
 
 const C = Object.freeze({
-  TOKEN: cleanToken(CONFIG.TOKEN),
-  GUILD: idFrom(CONFIG.GUILD, true),
-  CHANNEL: idFrom(CONFIG.CHANNEL, false),
-  WEBHOOK: String(CONFIG.WEBHOOK || '').trim(),
   DIR: join(__dirname, 'recordings'),
   TMP: join(tmpdir(), 'dvc-rec'),
   UPLOAD_CONCURRENCY: clampInt(CONFIG.UPLOAD_CONCURRENCY, 2, 1, 8),
@@ -62,7 +60,7 @@ const C = Object.freeze({
   HEALTH_MS: 60000,
   SHUTDOWN_WAIT_MS: 45000,
   MIN_DURATION_S: clampInt(CONFIG.MIN_DURATION_S, 2, 0, 3600),
-  MAX_SESSION_MS: clampInt(CONFIG.MAX_SESSION_MS, 21600000, 60000, 86400000),
+  MAX_SESSION_MS: clampInt(CONFIG.MAX_SESSION_MS, 300000, 60000, 86400000),
   AUTO_CLEAN_TMP_MS: 600000,
   RETRY_UPLOAD: 4,
   JOIN_COOLDOWN_MS: 2500,
@@ -70,27 +68,194 @@ const C = Object.freeze({
   LOG: String(CONFIG.LOG_LEVEL || 'info').toLowerCase(),
 });
 
-function validateConfig() {
-  const missing = [];
-  if (!C.TOKEN) missing.push('TOKEN');
-  if (!C.GUILD) missing.push('GUILD');
-  if (!C.CHANNEL) missing.push('CHANNEL');
-  if (!C.WEBHOOK) missing.push('WEBHOOK');
-  if (missing.length) {
-    console.error('index.js at the top: CONFIG is empty: ' + missing.join(', ') + ' - fill them in and restart');
+const BACKUP_FILE = join(__dirname, 'config-backup.json');
+
+function cleanAccount(a) {
+  if (!a || typeof a !== 'object') return null;
+  return {
+    token: cleanToken(a.TOKEN),
+    guild: idFrom(a.GUILD, true),
+    channel: idFrom(a.CHANNEL, false),
+    webhook: String(a.WEBHOOK || '').trim(),
+  };
+}
+
+const TOKEN_FILE = join(__dirname, 'token.txt');
+const CONFIG_FILE = join(__dirname, 'config.txt');
+
+function readSecretFile(p) {
+  try {
+    const text = readFileSync(p, 'utf8');
+    try { chmodSync(p, 0o600); } catch (e) {}
+    return text;
+  } catch (e) {
+    return null;
+  }
+}
+
+function parseConfigTxt(text) {
+  const base = {};
+  const sections = [];
+  let cur = base;
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const sec = line.match(/^\[(\d+)\]$/);
+    if (sec) {
+      const idx = Number(sec[1]) - 1;
+      if (!sections[idx]) sections[idx] = {};
+      cur = sections[idx];
+      continue;
+    }
+    const kv = line.match(/^([A-Za-z_]+)\s*=\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1].toUpperCase();
+    if (key === 'TOKEN' || key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK') cur[key] = kv[2].trim();
+  }
+  return { base, sections: sections.filter(Boolean) };
+}
+
+function parseTokenTxt(text) {
+  const out = [];
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    out.push(line);
+  }
+  return out;
+}
+
+function collectAccounts() {
+  const out = [];
+  const pushRaw = a => {
+    const c = cleanAccount(a);
+    if (c && (c.token || c.guild || c.channel || c.webhook)) out.push(c);
+  };
+  let base = cleanAccount(CONFIG) || { token: '', guild: '', channel: '', webhook: '' };
+
+  if (Array.isArray(CONFIG.ACCOUNTS)) {
+    for (const a of CONFIG.ACCOUNTS) pushRaw(a);
+  }
+
+  const cfgText = readSecretFile(CONFIG_FILE);
+  if (cfgText != null) {
+    const parsed = parseConfigTxt(cfgText);
+    const fileBase = cleanAccount(parsed.base);
+    if (fileBase && (fileBase.token || fileBase.guild || fileBase.channel || fileBase.webhook)) {
+      base = fileBase;
+      if (fileBase.token) pushRaw(fileBase);
+    }
+    for (const s of parsed.sections) pushRaw(s);
+    console.info('loaded config.txt (base + ' + parsed.sections.length + ' section(s))');
+  }
+
+  pushRaw(CONFIG);
+
+  const tokText = readSecretFile(TOKEN_FILE);
+  if (tokText != null) {
+    const tokens = parseTokenTxt(tokText);
+    for (const tk of tokens) pushRaw({ TOKEN: tk, GUILD: base.guild, CHANNEL: base.channel, WEBHOOK: base.webhook });
+    if (tokens.length) console.info('loaded token.txt (' + tokens.length + ' token(s))');
+  }
+
+  for (const c of out) {
+    if (!c.guild) c.guild = base.guild || '';
+    if (!c.channel) c.channel = base.channel || '';
+    if (!c.webhook) c.webhook = base.webhook || '';
+  }
+  return out;
+}
+
+function resolveAccounts() {
+  const src = collectAccounts();
+  const seen = new Set();
+  const out = [];
+  for (const c of src) {
+    if (c.token && seen.has(c.token)) {
+      console.warn('duplicate token skipped: the same token is listed more than once (CONFIG / config.txt / token.txt)');
+      continue;
+    }
+    if (c.token) seen.add(c.token);
+    c.label = 'acc' + (out.length + 1);
+    out.push(c);
+  }
+  return out;
+}
+
+function loadBackupAccounts() {
+  try {
+    const raw = JSON.parse(readFileSync(BACKUP_FILE, 'utf8'));
+    const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.accounts) ? raw.accounts : (raw && raw.TOKEN ? [raw] : []));
+    const out = [];
+    for (const a of list) {
+      const c = cleanAccount(a);
+      if (c && (c.token || c.guild || c.channel || c.webhook)) out.push(c);
+    }
+    return out.length ? out : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveBackupAccounts(accounts) {
+  try {
+    const out = accounts.map(a => ({ TOKEN: a.token, GUILD: a.guild, CHANNEL: a.channel, WEBHOOK: a.webhook }));
+    writeFileSync(BACKUP_FILE, JSON.stringify({ accounts: out }), { mode: 0o600 });
+    try { chmodSync(BACKUP_FILE, 0o600); } catch (e) {}
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function resolveAccountsWithRestore() {
+  let accounts = resolveAccounts();
+  if (!accounts.some(a => a.token)) {
+    const bak = loadBackupAccounts();
+    if (bak) {
+      const seen = new Set();
+      accounts = [];
+      for (const c of bak) {
+        if (c.token && seen.has(c.token)) continue;
+        if (c.token) seen.add(c.token);
+        c.label = 'acc' + (accounts.length + 1);
+        accounts.push(c);
+      }
+      if (accounts.some(a => a.token)) {
+        console.info('CONFIG restored from local backup config-backup.json (' + accounts.length + ' account(s)) - no refill needed after index.js replacement');
+      }
+    }
+  }
+  return accounts;
+}
+
+function validateAccounts(accounts) {
+  if (!accounts.length || !accounts.some(a => a.token || a.guild || a.channel || a.webhook)) {
+    console.error('no account config found: fill CONFIG in index.js, or place token.txt / config.txt next to index.js (no local backup config-backup.json was found to restore from)');
     process.exit(1);
   }
-  if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(C.WEBHOOK)) {
-    console.error('CONFIG.WEBHOOK is not a Discord webhook URL');
-    process.exit(1);
-  }
-  if (!/^\d{17,20}$/.test(C.GUILD) || !/^\d{17,20}$/.test(C.CHANNEL)) {
-    console.error('CONFIG.GUILD / CONFIG.CHANNEL must be 17-20 digit IDs (a channel URL is also accepted)');
-    process.exit(1);
-  }
-  if (C.TOKEN.length < 24 || /YOUR_|example|password/i.test(C.TOKEN)) {
-    console.error('CONFIG.TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
-    process.exit(1);
+  for (const a of accounts) {
+    const missing = [];
+    if (!a.token) missing.push('TOKEN');
+    if (!a.guild) missing.push('GUILD');
+    if (!a.channel) missing.push('CHANNEL');
+    if (!a.webhook) missing.push('WEBHOOK');
+    if (missing.length) {
+      console.error('CONFIG account ' + a.label + ' is incomplete: ' + missing.join(', ') + ' - fill them in and restart');
+      process.exit(1);
+    }
+    if (!/^https:\/\/discord\.com\/api\/webhooks\//.test(a.webhook)) {
+      console.error('CONFIG account ' + a.label + ': WEBHOOK is not a Discord webhook URL');
+      process.exit(1);
+    }
+    if (!/^\d{17,20}$/.test(a.guild) || !/^\d{17,20}$/.test(a.channel)) {
+      console.error('CONFIG account ' + a.label + ': GUILD / CHANNEL must be 17-20 digit IDs (a channel URL is also accepted)');
+      process.exit(1);
+    }
+    if (a.token.length < 24 || /YOUR_|example|password/i.test(a.token)) {
+      console.error('CONFIG account ' + a.label + ': TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
+      process.exit(1);
+    }
   }
 }
 
@@ -103,6 +268,12 @@ const L = {
   w: (...a) => lv <= 2 && console.warn('[' + t() + '] W', ...a),
   e: (...a) => lv <= 3 && console.error('[' + t() + '] E', ...a),
 };
+const makeLog = ref => ({
+  d: (...a) => L.d('[' + ref.v + ']', ...a),
+  i: (...a) => L.i('[' + ref.v + ']', ...a),
+  w: (...a) => L.w('[' + ref.v + ']', ...a),
+  e: (...a) => L.e('[' + ref.v + ']', ...a),
+});
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ensure = p => mkdir(p, { recursive: true });
 const uid = id => id + '_' + Date.now() + '_' + process.hrtime.bigint().toString(36);
@@ -263,13 +434,14 @@ async function convertPcmToWav(pcm, base, segLimit) {
 }
 
 class Session {
-  constructor(userId, tag, receiver, queue, hook, userObj) {
+  constructor(userId, tag, receiver, queue, hook, userObj, log) {
     this.id = userId;
     this.tag = tag;
     this.userObj = userObj || null;
     this.rx = receiver;
     this.q = queue;
     this.hook = hook;
+    this.log = log || L;
     this.stream = null;
     this.ws = null;
     this.pcm = null;
@@ -278,6 +450,8 @@ class Session {
     this.timer = null;
     this.bytes = 0;
     this.spoke = false;
+    this.wsError = false;
+    this.onTimeout = null;
   }
 
   async start() {
@@ -299,20 +473,20 @@ class Session {
     this.stream.pipe(this.ws);
 
     this.stream.on('error', e => {
-      if (!this.done) L.e('stream ' + this.id + ': ' + e.message);
+      if (!this.done) this.log.e('stream ' + this.id + ': ' + e.message);
     });
     this.ws.on('error', e => {
       this.wsError = true;
-      if (!this.done) L.e('write ' + this.id + ': ' + e.message);
+      if (!this.done) this.log.e('write ' + this.id + ': ' + e.message);
     });
 
     this.timer = setTimeout(() => {
-      L.w('max session ' + (this.tag || this.id));
+      this.log.w('max session ' + (this.tag || this.id));
       if (this.onTimeout) this.onTimeout().catch(function () {});
       else this.stop().catch(function () {});
     }, C.MAX_SESSION_MS);
 
-    L.i('REC start ' + (this.tag || this.id));
+    this.log.i('REC start ' + (this.tag || this.id));
   }
 
   async stop() {
@@ -361,16 +535,16 @@ class Session {
     }
 
     if (this.wsError) {
-      L.e('recording file write failed for ' + (this.tag || this.id) + ' - upload skipped (disk full?)');
+      this.log.e('recording file write failed for ' + (this.tag || this.id) + ' - upload skipped (disk full?)');
       await unlink(this.pcm).catch(function () {});
       PROTECTED.delete(this.pcm);
       return;
     }
 
     const pcmBytes = this.bytes || 0;
-    L.i('REC end ' + (this.tag || this.id) + ' (' + fmt(sec) + ', pcm ' + pcmBytes + 'B, spoke=' + (this.spoke ? 'yes' : 'no') + ')');
+    this.log.i('REC end ' + (this.tag || this.id) + ' (' + fmt(sec) + ', pcm ' + pcmBytes + 'B, spoke=' + (this.spoke ? 'yes' : 'no') + ')');
     if (pcmBytes < 9600) {
-      L.w(this.spoke
+      this.log.w(this.spoke
         ? 'speaking was detected but NO audio packets arrived from ' + (this.tag || this.id) + ' - decode/SSRC problem, nothing to upload'
         : 'no audio received from ' + (this.tag || this.id) + ' - user did not speak while the recorder was in the VC, nothing to upload');
       await unlink(this.pcm).catch(function () {});
@@ -379,19 +553,23 @@ class Session {
     }
     const base = join(C.DIR, basename(this.pcm, '.pcm'));
     const pcm = this.pcm;
+    const log = this.log;
+    const hook = this.hook;
+    const id = this.id;
+    const tag = this.tag;
 
     await this.q.add(async () => {
       let files = [];
       try {
         files = await convertPcmToWav(pcm, base);
         for (let i = 0; i < files.length; i++) {
-          const st = await this.hook.send(files[i], { userId: this.id, tag: this.tag, sec, part: files.length > 1 ? (i + 1) + '/' + files.length : null });
-          L.i('UP ' + st + ' ' + basename(files[i]));
+          const st = await hook.send(files[i], { userId: id, tag, sec, part: files.length > 1 ? (i + 1) + '/' + files.length : null });
+          log.i('UP ' + st + ' ' + basename(files[i]));
         }
         await Promise.allSettled(files.map(p => unlink(p)));
         files = [];
       } catch (e) {
-        L.e('up ' + this.id + ': ' + e.message + ' (kept local: ' + files.map(f => basename(f)).join(', ') + ')');
+        log.e('up ' + id + ': ' + e.message + ' (kept local: ' + files.map(f => basename(f)).join(', ') + ')');
       } finally {
         await unlink(pcm).catch(function () {});
         PROTECTED.delete(pcm);
@@ -401,11 +579,14 @@ class Session {
 }
 
 class App {
-  constructor() {
+  constructor(acct, opts) {
+    this.acct = acct;
+    this.labelRef = { v: acct.label };
+    this.log = makeLog(this.labelRef);
     this.client = new Client({ checkUpdate: false });
     this.conn = null;
     this.q = new Queue(C.UPLOAD_CONCURRENCY);
-    this.hook = new Hook(C.WEBHOOK);
+    this.hook = new Hook(acct.webhook);
     this.map = new Map();
     this.down = false;
     this.lock = false;
@@ -416,12 +597,17 @@ class App {
     this.stats = { joins: 0, records: 0 };
     this.expectSelfLeaveUntil = 0;
     this.badCycles = 0;
+    this.badKeep = 0;
     this.skipRejoinUntil = 0;
+    this.joinedAt = 0;
+    this.reconnectSince = 0;
+    this.cleaner = !!(opts && opts.cleaner);
+    this.dead = false;
   }
 
   meVoice() {
     try {
-      const g = this.client.guilds.cache.get(C.GUILD);
+      const g = this.client.guilds.cache.get(this.acct.guild);
       const me = g && g.members.cache.get(this.client.user.id);
       return me ? me.voice : null;
     } catch (e) {
@@ -430,42 +616,47 @@ class App {
   }
 
   async run() {
-    this.trap();
-    this.client.on('error', e => L.e('client:', e.message));
-    this.client.on('warn', m => L.w('client:', m));
-    this.client.on('disconnect', () => L.w('gateway disconnect'));
-    this.client.on('reconnecting', () => L.i('gateway reconnecting'));
+    this.client.on('error', e => this.log.e('client:', e.message));
+    this.client.on('warn', m => this.log.w('client:', m));
+    this.client.on('disconnect', () => this.log.w('gateway disconnect'));
+    this.client.on('reconnecting', () => this.log.i('gateway reconnecting'));
 
     this.client.once('ready', async () => {
-      L.i('ready ' + this.client.user.tag);
+      this.labelRef.v = this.client.user.tag;
+      this.log.i('ready ' + this.client.user.tag);
       try {
         const st = await this.hook.sendText('VC Recorder started: ' + this.client.user.tag);
-        L.i('webhook test OK ' + st);
+        this.log.i('webhook test OK ' + st);
       } catch (e) {
         const status = e && e.response && e.response.status;
-        L.e('webhook test FAILED HTTP ' + (status || '?') + ': ' + e.message + ' - recordings will NOT arrive until CONFIG.WEBHOOK is fixed');
+        this.log.e('webhook test FAILED HTTP ' + (status || '?') + ': ' + e.message + ' - recordings will NOT arrive until this account\'s WEBHOOK is fixed');
       }
       this.watch();
-      this.timers.push(setInterval(() => { this.keep().catch(e => L.e('keep:', e.message)); }, C.KEEPALIVE_MS));
+      this.timers.push(setInterval(() => { this.keep().catch(e => this.log.e('keep:', e.message)); }, C.KEEPALIVE_MS));
       this.timers.push(setInterval(() => this.health(), C.HEALTH_MS));
-      this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
-      this.join().catch(e => L.e('join:', e.message));
+      if (this.cleaner) this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
+      this.join().catch(e => this.log.e('join:', e.message));
     });
 
-    L.i('login as user token (len=' + C.TOKEN.length + ', mfa=' + (C.TOKEN.startsWith('mfa.') || C.TOKEN.startsWith('MFA.') ? 'yes' : 'no') + ')');
+    this.log.i('login as user token (len=' + this.acct.token.length + ', mfa=' + (this.acct.token.startsWith('mfa.') || this.acct.token.startsWith('MFA.') ? 'yes' : 'no') + ')');
     for (let attempt = 1; ; attempt++) {
       try {
-        await this.client.login(C.TOKEN);
+        await this.client.login(this.acct.token);
         return;
       } catch (e) {
         const msg = (e && e.message) || String(e);
         if (/invalid token|TOKEN_INVALID|401/i.test(msg)) {
-          L.e('login failed: user token is invalid. Re-copy the user token (account password / bot token will not work). If the password was changed or you logged out everywhere, the token has rotated and must be fetched again.');
-          process.exit(1);
+          this.log.e('login failed: user token is invalid for this account - it stays offline, other accounts keep running. Re-copy the user token (account password / bot token will not work). If the password was changed or you logged out everywhere, the token has rotated and must be fetched again.');
+          this.dead = true;
+          return;
         }
-        if (attempt >= 5) throw e;
+        if (attempt >= 5) {
+          this.log.e('login failed after 5 attempts: ' + msg + ' - this account stays offline, other accounts keep running');
+          this.dead = true;
+          return;
+        }
         const delay = Math.min(3000 * Math.pow(2, attempt - 1), 30000);
-        L.w('login retry ' + attempt + ': ' + msg + ' -> ' + delay + 'ms');
+        this.log.w('login retry ' + attempt + ': ' + msg + ' -> ' + delay + 'ms');
         await sleep(delay);
       }
     }
@@ -477,17 +668,17 @@ class App {
       try {
         const id = n.id || o.id;
         if (this.client.user && id === this.client.user.id) {
-          if (n.channelId !== C.CHANNEL) {
+          if (n.channelId !== this.acct.channel) {
             if (Date.now() < this.expectSelfLeaveUntil) return;
-            L.w('left target -> rejoin');
+            this.log.w('left target -> rejoin');
             await sleep(C.REJOIN_BASE_MS);
             await this.join();
           }
           return;
         }
 
-        const was = o.channelId === C.CHANNEL;
-        const now = n.channelId === C.CHANNEL;
+        const was = o.channelId === this.acct.channel;
+        const now = n.channelId === this.acct.channel;
 
         if (!was && now) {
           if (n.member && n.member.user && n.member.user.bot) return;
@@ -496,19 +687,19 @@ class App {
           await this.close(id);
         }
       } catch (e) {
-        L.e('voiceStateUpdate:', e.message);
+        this.log.e('voiceStateUpdate:', e.message);
       }
     });
   }
 
   async open(id, tag, userObj) {
     if (this.map.has(id) || !this.conn || !this.conn.receiver || this.conn.status !== 0 || this.down) return;
-    const s = new Session(id, tag, this.conn.receiver, this.q, this.hook, userObj);
+    const s = new Session(id, tag, this.conn.receiver, this.q, this.hook, userObj, this.log);
     s.onTimeout = async () => {
       await this.close(id);
       try {
-        const g = this.client.guilds.cache.get(C.GUILD);
-        const ch = g && g.channels.cache.get(C.CHANNEL);
+        const g = this.client.guilds.cache.get(this.acct.guild);
+        const ch = g && g.channels.cache.get(this.acct.channel);
         const m = ch && ch.members && ch.members.get(id);
         if (m && !(m.user && m.user.bot)) await this.open(id, tag, m.user);
       } catch (e) {}
@@ -526,7 +717,7 @@ class App {
         }
         this.map.delete(id);
         if (s.pcm) PROTECTED.delete(s.pcm);
-        L.e('open ' + id + ': ' + e.message);
+        this.log.e('open ' + id + ': ' + e.message);
         return;
       }
     }
@@ -539,7 +730,7 @@ class App {
     try {
       await s.stop();
     } catch (e) {
-      L.e('close ' + id + ': ' + e.message);
+      this.log.e('close ' + id + ': ' + e.message);
     }
   }
 
@@ -553,14 +744,14 @@ class App {
         if (this.down) break;
         this.lastJoin = Date.now();
         try {
-          const g = this.client.guilds.cache.get(C.GUILD);
-          if (!g) throw new Error('guild ' + C.GUILD);
-          const ch = g.channels.cache.get(C.CHANNEL);
-          if (!ch || (ch.type !== 'GUILD_VOICE' && ch.type !== 'GUILD_STAGE_VOICE')) throw new Error('vc ' + C.CHANNEL);
+          const g = this.client.guilds.cache.get(this.acct.guild);
+          if (!g) throw new Error('guild ' + this.acct.guild);
+          const ch = g.channels.cache.get(this.acct.channel);
+          if (!ch || (ch.type !== 'GUILD_VOICE' && ch.type !== 'GUILD_STAGE_VOICE')) throw new Error('vc ' + this.acct.channel);
 
           const v = this.meVoice();
-          if (v && v.channelId === C.CHANNEL && this.conn && this.conn.status === 0) {
-            L.i('join skip: already connected');
+          if (v && v.channelId === this.acct.channel && this.conn && this.conn.status === 0) {
+            this.log.i('join skip: already connected');
             await this.sync(ch);
             this.fail = 0;
             this.badKeep = 0;
@@ -568,7 +759,7 @@ class App {
           }
           if (this.conn && this.conn.status !== 4) {
             const st0 = this.conn.status;
-            L.w('join wait: conn status=' + st0 + ' (mid-transition), waiting up to 20s to settle');
+            this.log.w('join wait: conn status=' + st0 + ' (mid-transition), waiting up to 20s to settle');
             let settled = false;
             for (let i = 0; i < 40; i++) {
               await sleep(500);
@@ -576,14 +767,14 @@ class App {
               if (this.conn.status === 0) break;
             }
             if (this.conn && this.conn.status === 0) {
-              L.i('join wait: settled connected');
+              this.log.i('join wait: settled connected');
               await this.sync(ch);
               this.fail = 0;
               this.badKeep = 0;
               return;
             }
-            if (!settled) L.w('join wait: still status=' + (this.conn ? this.conn.status : 'null') + ' after 20s - forcing replace');
-            else L.w('join wait: settled disconnected (was ' + st0 + ') - replacing');
+            if (!settled) this.log.w('join wait: still status=' + (this.conn ? this.conn.status : 'null') + ' after 20s - forcing replace');
+            else this.log.w('join wait: settled disconnected (was ' + st0 + ') - replacing');
           }
 
           if (this.conn) {
@@ -604,7 +795,7 @@ class App {
             ]);
           } catch (e) {
             if (/timeout 25s/.test(e.message)) {
-              L.e('joinChannel timed out (voice WS/UDP never became ready) - forcing disconnect and retry');
+              this.log.e('joinChannel timed out (voice WS/UDP never became ready) - forcing disconnect and retry');
               try { const mc = this.client.voice && this.client.voice.connection; if (mc) mc.disconnect(); } catch (err) {}
               this.conn = null;
             }
@@ -612,38 +803,38 @@ class App {
           }
           this.conn = conn;
           conn.on('disconnect', () => {
-            L.w('voice connection disconnected');
+            this.log.w('voice connection disconnected');
             if (this.conn === conn) this.conn = null;
           });
           conn.on('error', e => {
-            L.e('voice connection error: ' + ((e && e.message) || e));
+            this.log.e('voice connection error: ' + ((e && e.message) || e));
           });
           conn.on('failed', e => {
-            L.e('voice connection failed: ' + ((e && e.message) || e));
+            this.log.e('voice connection failed: ' + ((e && e.message) || e));
             if (this.conn === conn) this.conn = null;
           });
           conn.on('reconnecting', () => {
-            L.w('voice connection reconnecting (library auto-reconnect)');
+            this.log.w('voice connection reconnecting (library auto-reconnect)');
           });
           conn.on('authenticated', () => {
-            L.i('voice authenticated');
+            this.log.i('voice authenticated');
           });
           conn.once('ready', () => {
-            L.i('voice ready');
+            this.log.i('voice ready');
           });
-          this.conn.on('speaking', (user, speaking) => {
+          conn.on('speaking', (user, speaking) => {
             if (!speaking) return;
             if (user && user.id) {
               const s = this.map.get(user.id);
               if (s) s.spoke = true;
             }
-            L.i('speaking ' + (user ? (user.tag || user.id) : '(uncached user)'));
+            this.log.i('speaking ' + (user ? (user.tag || user.id) : '(uncached user)'));
           });
           this.stats.joins++;
           this.joinedAt = Date.now();
           this.badKeep = 0;
           this.badCycles = 0;
-          L.i('hold ' + ch.name + ' (#' + this.stats.joins + ')');
+          this.log.i('hold ' + ch.name + ' (#' + this.stats.joins + ')');
           this.fail = 0;
           const stale = [...this.map.values()];
           if (stale.length) {
@@ -655,7 +846,7 @@ class App {
         } catch (e) {
           this.fail++;
           const delay = Math.min(C.REJOIN_BASE_MS * Math.pow(2, Math.min(this.fail, 6)), C.REJOIN_MAX_MS);
-          L.e('join #' + this.fail + ': ' + e.message + ' -> ' + delay + 'ms');
+          this.log.e('join #' + this.fail + ': ' + e.message + ' -> ' + delay + 'ms');
           await sleep(delay);
         }
       }
@@ -680,12 +871,12 @@ class App {
   }
 
   async keep() {
-    if (this.down || this.lock) return;
+    if (this.down || this.lock || this.dead) return;
     if (this.joinedAt && Date.now() - this.joinedAt < 30000) return;
     if (this.conn && this.conn.status === 3) {
       if (!this.reconnectSince) this.reconnectSince = Date.now();
       else if (Date.now() - this.reconnectSince > 90000) {
-        L.w('conn stuck reconnecting -> force rejoin');
+        this.log.w('conn stuck reconnecting -> force rejoin');
         this.reconnectSince = 0;
         this.expectSelfLeaveUntil = Date.now() + 10000;
         try { this.conn.disconnect(); } catch (e) {}
@@ -698,42 +889,42 @@ class App {
     }
     if (this.skipRejoinUntil && Date.now() < this.skipRejoinUntil) return;
     const v = this.meVoice();
-    const inChan = !!(v && v.channelId === C.CHANNEL);
+    const inChan = !!(v && v.channelId === this.acct.channel);
     const connDead = !this.conn || this.conn.status === 4;
     if (inChan && !connDead) {
       this.badKeep = 0;
       this.badCycles = 0;
       if (this.conn.status === 0) {
         try {
-          const g = this.client.guilds.cache.get(C.GUILD);
-          const ch = g && g.channels.cache.get(C.CHANNEL);
+          const g = this.client.guilds.cache.get(this.acct.guild);
+          const ch = g && g.channels.cache.get(this.acct.channel);
           if (ch) await this.sync(ch);
         } catch (e) {}
       }
       return;
     }
     this.badKeep = (this.badKeep || 0) + 1;
-    L.w('keepalive bad check #' + this.badKeep + ' (voice=' + (v ? v.channelId : 'null') + ', conn=' + (this.conn ? this.conn.status : 'null') + ')');
+    this.log.w('keepalive bad check #' + this.badKeep + ' (voice=' + (v ? v.channelId : 'null') + ', conn=' + (this.conn ? this.conn.status : 'null') + ')');
     if (this.badKeep < 2) return;
     this.badKeep = 0;
     this.badCycles = (this.badCycles || 0) + 1;
     if (this.badCycles >= 5) {
       this.badCycles = 0;
       this.skipRejoinUntil = Date.now() + 60000;
-      L.w('voice leg failing: 5 rejoin cycles dead (gateway in-channel, voice conn DISCONNECTED) - backing off 60s; if this repeats, Katabump->Discord voice UDP is blocked, code cannot fix that');
+      this.log.w('voice leg failing: 5 rejoin cycles dead (gateway in-channel, voice conn DISCONNECTED) - backing off 60s; if this repeats, Katabump->Discord voice UDP is blocked, code cannot fix that');
       return;
     }
-    L.w('keepalive rejoin');
+    this.log.w('keepalive rejoin');
     await this.join();
   }
 
   health() {
     if (!this.client.user) return;
     const v = this.meVoice();
-    const inVc = !!(v && v.channelId === C.CHANNEL);
+    const inVc = !!(v && v.channelId === this.acct.channel);
     const mem = Math.round((totalmem() - freemem()) / 1048576);
     const up = Math.round((Date.now() - this.started) / 1000);
-    L.d('health in=' + inVc + ' sess=' + this.map.size + ' q=' + this.q.size + ' mem=' + mem + 'MB up=' + fmt(up) + ' joins=' + this.stats.joins + ' recs=' + this.stats.records + ' fail=' + this.fail);
+    this.log.d('health in=' + inVc + ' sess=' + this.map.size + ' q=' + this.q.size + ' mem=' + mem + 'MB up=' + fmt(up) + ' joins=' + this.stats.joins + ' recs=' + this.stats.records + ' fail=' + this.fail);
   }
 
   async cleanTmp() {
@@ -766,39 +957,57 @@ class App {
     } catch (e) {}
   }
 
-  trap() {
-    const halt = async sig => {
-      if (this.down) return;
-      this.down = true;
-      L.i('halt ' + sig);
-      this.timers.forEach(clearInterval);
-      const pending = [...this.map.entries()];
-      this.map.clear();
-      await Promise.allSettled(pending.map(function (pair) { return pair[1].stop(); }));
-      try { if (this.conn) this.conn.disconnect(); } catch (e) {}
-      const end = Date.now() + C.SHUTDOWN_WAIT_MS;
-      while (this.q.size > 0 && Date.now() < end) await sleep(250);
-      try { this.client.destroy(); } catch (e) {}
-      process.exit(0);
-    };
-    process.on('SIGINT', () => halt('SIGINT'));
-    process.on('SIGTERM', () => halt('SIGTERM'));
-    process.on('unhandledRejection', e => L.e('reject:', (e && e.message) || e));
-    process.on('uncaughtException', e => {
-      L.e('uncaught:', e.message);
-    });
+  async shutdown() {
+    if (this.down) return;
+    this.down = true;
+    this.timers.forEach(clearInterval);
+    const pending = [...this.map.values()];
+    this.map.clear();
+    await Promise.allSettled(pending.map(function (s) { return s.stop(); }));
+    try { if (this.conn) this.conn.disconnect(); } catch (e) {}
+    const end = Date.now() + C.SHUTDOWN_WAIT_MS;
+    while (this.q.size > 0 && Date.now() < end) await sleep(250);
+    try { this.client.destroy(); } catch (e) {}
   }
 }
 
-module.exports = { wavHeader, convertPcmToWav, cleanToken, idFrom, Queue, Hook, Session, App };
+function trapAll(apps) {
+  let done = false;
+  const halt = async sig => {
+    if (done) return;
+    done = true;
+    L.i('halt ' + sig);
+    await Promise.allSettled(apps.map(a => a.shutdown()));
+    process.exit(0);
+  };
+  process.on('SIGINT', () => halt('SIGINT'));
+  process.on('SIGTERM', () => halt('SIGTERM'));
+  process.on('unhandledRejection', e => L.e('reject:', (e && e.message) || e));
+  process.on('uncaughtException', e => {
+    L.e('uncaught:', e.message);
+  });
+}
+
+module.exports = { wavHeader, convertPcmToWav, cleanToken, idFrom, Queue, Hook, Session, App, resolveAccounts, resolveAccountsWithRestore, validateAccounts, loadBackupAccounts, saveBackupAccounts, makeLog, BACKUP_FILE };
 
 if (require.main === module) {
-  validateConfig();
+  const accounts = resolveAccountsWithRestore();
+  validateAccounts(accounts);
+  if (saveBackupAccounts(accounts)) L.i('CONFIG saved to local backup config-backup.json (' + accounts.length + ' account(s)) - next index.js replacement will restore it automatically');
   (async () => {
     try {
       await ensure(C.DIR);
       await ensure(C.TMP);
-      await new App().run();
+      const apps = accounts.map((a, i) => new App(a, { cleaner: i === 0 }));
+      trapAll(apps);
+      L.i('starting ' + apps.length + ' account(s)');
+      await Promise.allSettled(apps.map(async (a, i) => {
+        if (i > 0) await sleep(i * 3000);
+        return a.run();
+      }));
+      if (apps.length && apps.every(a => a.dead)) {
+        L.e('all accounts are offline (every login failed) - check the tokens; the process stays up so other accounts can be fixed by editing config and restarting');
+      }
     } catch (e) {
       L.e('fatal:', e.message);
       process.exit(1);
