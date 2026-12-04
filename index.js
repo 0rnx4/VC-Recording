@@ -74,19 +74,18 @@ function readSecretFile(p) {
 
 function parseConfigTxt(text) {
   const base = {};
-  const sections = [];
-  let cur = base;
   let tokenIgnored = false;
+  let sectionIgnored = false;
+  let inSection = false;
   for (const rawLine of String(text).split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
-    const sec = line.match(/^\[(\d+)\]$/);
-    if (sec) {
-      const idx = Number(sec[1]) - 1;
-      if (!sections[idx]) sections[idx] = {};
-      cur = sections[idx];
+    if (/^\[\d+\]$/.test(line)) {
+      inSection = true;
+      sectionIgnored = true;
       continue;
     }
+    if (inSection) continue;
     const kv = line.match(/^([A-Za-z_]+)\s*=\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1].toUpperCase();
@@ -95,9 +94,9 @@ function parseConfigTxt(text) {
       if (value) tokenIgnored = true;
       continue;
     }
-    if (key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK' || key === 'LOG_LEVEL' || key === 'MIN_DURATION_S' || key === 'MAX_SESSION_MS' || key === 'UPLOAD_CONCURRENCY') cur[key] = value;
+    if (key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK' || key === 'LOG_LEVEL' || key === 'MIN_DURATION_S' || key === 'MAX_SESSION_MS' || key === 'UPLOAD_CONCURRENCY') base[key] = value;
   }
-  return { base, sections: sections.filter(Boolean), tokenIgnored };
+  return { base, tokenIgnored, sectionIgnored };
 }
 
 function parseTokenTxt(text) {
@@ -115,10 +114,11 @@ function parseTokenTxt(text) {
 
 const FILE_CFG = (() => {
   const text = readSecretFile(CONFIG_FILE);
-  if (text == null) return { base: {}, sections: [] };
+  if (text == null) return { base: {} };
   const parsed = parseConfigTxt(text);
-  console.info('loaded config.txt (base + ' + parsed.sections.length + ' section(s))');
+  console.info('loaded config.txt');
   if (parsed.tokenIgnored) console.warn('TOKEN in config.txt is ignored: tokens belong in token.txt (one per line)');
+  if (parsed.sectionIgnored) console.warn('[N] sections in config.txt are ignored: one shared config applies to every token in token.txt');
   return parsed;
 })();
 
@@ -158,16 +158,10 @@ const C = Object.freeze({
 function collectAccounts() {
   const out = [];
   const base = cleanAccount(FILE_CFG.base) || { token: '', guild: '', channel: '', webhook: '' };
-  for (let i = 0; i < FILE_TOKENS.length; i++) {
-    const token = cleanToken(FILE_TOKENS[i]);
+  for (const raw of FILE_TOKENS) {
+    const token = cleanToken(raw);
     if (!token) continue;
-    const sec = i === 0 ? null : cleanAccount(FILE_CFG.sections[i - 1]);
-    out.push({
-      token,
-      guild: (sec && sec.guild) || base.guild || '',
-      channel: (sec && sec.channel) || base.channel || '',
-      webhook: (sec && sec.webhook) || base.webhook || '',
-    });
+    out.push({ token, guild: base.guild || '', channel: base.channel || '', webhook: base.webhook || '' });
   }
   return out;
 }
