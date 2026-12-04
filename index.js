@@ -32,10 +32,16 @@ const CONFIG = {
 
 const cleanToken = raw => {
   if (!raw) return '';
-  let v = String(raw).trim();
-  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+  let v = String(raw).replace(/^\uFEFF/, '').trim();
+  v = v.replace(/^authorization\s*:\s*/i, '');
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")) || (v.startsWith('`') && v.endsWith('`'))) v = v.slice(1, -1);
   v = v.replace(/^(Bot|Bearer)\s+/i, '').replace(/\s+/g, '');
   return v;
+};
+const tokenShape = token => {
+  if (/^mfa\.[\w-]+$/i.test(token)) return 'mfa';
+  if (/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) return 'standard';
+  return 'unknown';
 };
 const idFrom = (raw, isGuild) => {
   const url = String(raw || '').match(/channels\/(\d{17,20})\/(\d{17,20})/);
@@ -72,11 +78,13 @@ const BACKUP_FILE = join(__dirname, 'config-backup.json');
 
 function cleanAccount(a) {
   if (!a || typeof a !== 'object') return null;
+  let webhook = String(a.WEBHOOK || '').trim();
+  if ((webhook.startsWith('"') && webhook.endsWith('"')) || (webhook.startsWith("'") && webhook.endsWith("'"))) webhook = webhook.slice(1, -1).trim();
   return {
     token: cleanToken(a.TOKEN),
     guild: idFrom(a.GUILD, true),
     channel: idFrom(a.CHANNEL, false),
-    webhook: String(a.WEBHOOK || '').trim(),
+    webhook,
   };
 }
 
@@ -110,7 +118,7 @@ function parseConfigTxt(text) {
     const kv = line.match(/^([A-Za-z_]+)\s*=\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1].toUpperCase();
-    if (key === 'TOKEN' || key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK') cur[key] = kv[2].trim();
+    if (key === 'TOKEN' || key === 'GUILD' || key === 'CHANNEL' || key === 'WEBHOOK') cur[key] = kv[2].split(' #')[0].trim();
   }
   return { base, sections: sections.filter(Boolean) };
 }
@@ -118,9 +126,12 @@ function parseConfigTxt(text) {
 function parseTokenTxt(text) {
   const out = [];
   for (const rawLine of String(text).split(/\r?\n/)) {
-    const line = rawLine.trim();
+    let line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
-    out.push(line);
+    line = line.split(' #')[0].trim();
+    const kv = line.match(/^token\s*=\s*(.*)$/i);
+    if (kv) line = kv[1].trim();
+    if (line) out.push(line);
   }
   return out;
 }
@@ -142,8 +153,10 @@ function collectAccounts() {
     const parsed = parseConfigTxt(cfgText);
     const fileBase = cleanAccount(parsed.base);
     if (fileBase && (fileBase.token || fileBase.guild || fileBase.channel || fileBase.webhook)) {
-      base = fileBase;
-      if (fileBase.token) pushRaw(fileBase);
+      for (const k of ['token', 'guild', 'channel', 'webhook']) {
+        if (fileBase[k]) base[k] = fileBase[k];
+      }
+      if (fileBase.token) out.push(fileBase);
     }
     for (const s of parsed.sections) pushRaw(s);
     console.info('loaded config.txt (base + ' + parsed.sections.length + ' section(s))');
@@ -256,6 +269,12 @@ function validateAccounts(accounts) {
       console.error('CONFIG account ' + a.label + ': TOKEN does not look like a user token (too short or placeholder). Set the real user token, not a bot token or password.');
       process.exit(1);
     }
+    if (tokenShape(a.token) === 'unknown') {
+      console.warn('CONFIG account ' + a.label + ': token format is unusual (not the standard 3-part or mfa. shape) - login will still be attempted, but if it fails, re-copy the token exactly');
+    }
+  }
+  if (accounts.length > 8) {
+    console.warn(accounts.length + ' accounts configured: each account runs a full client - on a small host (Katabump free = 308MB RAM) this can run out of memory');
   }
 }
 
@@ -988,7 +1007,7 @@ function trapAll(apps) {
   });
 }
 
-module.exports = { wavHeader, convertPcmToWav, cleanToken, idFrom, Queue, Hook, Session, App, resolveAccounts, resolveAccountsWithRestore, validateAccounts, loadBackupAccounts, saveBackupAccounts, makeLog, BACKUP_FILE };
+module.exports = { wavHeader, convertPcmToWav, cleanToken, tokenShape, idFrom, Queue, Hook, Session, App, resolveAccounts, resolveAccountsWithRestore, validateAccounts, loadBackupAccounts, saveBackupAccounts, makeLog, parseTokenTxt, parseConfigTxt, BACKUP_FILE };
 
 if (require.main === module) {
   const accounts = resolveAccountsWithRestore();
