@@ -344,7 +344,9 @@ class Hook {
       if (meta.part) lines.push('Part: `' + meta.part + '`');
       lines.push('File: `' + name + '`');
       form.append('content', lines.join('\n'));
-      form.append('file', createReadStream(file), { filename: name, contentType: name.endsWith('.wav') ? 'audio/wav' : 'audio/mpeg' });
+      let knownLength;
+      try { knownLength = (await stat(file)).size; } catch (e) {}
+      form.append('file', createReadStream(file), { filename: name, contentType: name.endsWith('.wav') ? 'audio/wav' : 'audio/mpeg', knownLength });
       const res = await this.http.post(this.url, form, { headers: form.getHeaders() });
       return res.status;
     } catch (e) {
@@ -396,7 +398,7 @@ async function convertPcmToWav(pcm, base, segLimit) {
   const openSeg = async () => {
     idx++;
     cur = base + '_part' + String(idx).padStart(3, '0') + '.wav';
-    fh = await open(cur, 'w+');
+    fh = await open(cur, 'w+', 0o600);
     await fh.write(wavHeader(0), 0, 44, 0);
     curBytes = 0;
     files.push(cur);
@@ -407,36 +409,50 @@ async function convertPcmToWav(pcm, base, segLimit) {
     await fh.close();
     fh = null;
   };
-  const writeOut = async buf => {
+  const writeOut = async (buf, len) => {
     let off = 0;
-    while (off < buf.length) {
+    while (off < len) {
       if (!fh) await openSeg();
-      const n = Math.min(segLimit - curBytes, buf.length - off);
+      const n = Math.min(segLimit - curBytes, len - off);
       await fh.write(buf, off, n, 44 + curBytes);
       curBytes += n;
       off += n;
       if (curBytes >= segLimit) await closeSeg();
     }
   };
-  let leftover = Buffer.alloc(0);
+  const CH = 4 << 20;
+  const inBuf = Buffer.alloc(CH + 8);
+  const in16 = new Int16Array(inBuf.buffer, inBuf.byteOffset, (CH + 8) >> 1);
+  const outBuf = Buffer.alloc((CH >> 2) + 2);
+  const out16 = new Int16Array(outBuf.buffer, outBuf.byteOffset, ((CH >> 2) + 2) >> 1);
+  let produced = false;
+  const fin = await open(pcm, 'r');
   try {
-    for await (const chunk of createReadStream(pcm, { highWaterMark: 1 << 20 })) {
-      const buf = leftover.length ? Buffer.concat([leftover, chunk]) : chunk;
-      const usable = buf.length - (buf.length % 8);
-      leftover = Buffer.from(buf.subarray(usable));
-      if (!usable) continue;
-      const out = Buffer.alloc(usable / 4);
-      for (let i = 0, j = 0; i < usable; i += 8, j += 2) {
-        out.writeInt16LE(((buf.readInt16LE(i) + buf.readInt16LE(i + 2) + buf.readInt16LE(i + 4) + buf.readInt16LE(i + 6)) / 4) | 0, j);
+    let carry = 0;
+    for (;;) {
+      const { bytesRead } = await fin.read(inBuf, carry, CH - carry, null);
+      const total = carry + bytesRead;
+      const usable = total - (total % 8);
+      if (usable > 0) {
+        const frames = usable >> 3;
+        for (let f = 0, j = 0; f < frames; f++, j += 4) {
+          out16[f] = ((in16[j] + in16[j + 1] + in16[j + 2] + in16[j + 3]) / 4) | 0;
+        }
+        produced = true;
+        await writeOut(outBuf, frames * 2);
       }
-      await writeOut(out);
+      if (bytesRead === 0) break;
+      carry = total - usable;
+      if (carry > 0) inBuf.copyWithin(0, usable, total);
     }
   } catch (e) {
     if (fh) { try { await fh.close(); } catch (err) {} fh = null; }
     throw e;
+  } finally {
+    try { await fin.close(); } catch (e) {}
   }
   await closeSeg();
-  if (!files.length) throw new Error('wav conversion produced no files');
+  if (!produced) throw new Error('wav conversion produced no files');
   return files;
 }
 
@@ -476,7 +492,7 @@ class Session {
     this.bytes = 0;
     this.wsError = false;
     this.stream.on('data', d => { this.bytes += d.length; });
-    this.ws = createWriteStream(this.pcm, { highWaterMark: 2 << 20 });
+    this.ws = createWriteStream(this.pcm, { highWaterMark: 2 << 20, mode: 0o600 });
     this.stream.pipe(this.ws);
 
     this.stream.on('error', e => {
@@ -639,6 +655,7 @@ class App {
         this.log.e('webhook test FAILED HTTP ' + (status || '?') + ': ' + e.message + ' - recordings will NOT arrive until this account\'s WEBHOOK is fixed');
       }
       this.watch();
+      this.cleanTmp().catch(function () {});
       this.timers.push(setInterval(() => { this.keep().catch(e => this.log.e('keep:', e.message)); }, C.KEEPALIVE_MS));
       this.timers.push(setInterval(() => this.health(), C.HEALTH_MS));
       this.timers.push(setInterval(() => this.cleanTmp(), C.AUTO_CLEAN_TMP_MS));
@@ -954,12 +971,21 @@ class App {
     } catch (e) {}
     try {
       const files = await readdir(C.DIR);
+      const now = Date.now();
       let bytes = 0;
       let count = 0;
       for (const f of files) {
         if (!f.endsWith('.wav')) continue;
-        const st = await stat(join(C.DIR, f)).catch(function () { return null; });
-        if (st) { bytes += st.size; count++; }
+        const p = join(C.DIR, f);
+        const st = await stat(p).catch(function () { return null; });
+        if (!st) continue;
+        if (now - st.mtimeMs > 7 * 86400000) {
+          await unlink(p).catch(function () {});
+          L.w('clean: deleted failed-upload wav older than 7 days: ' + f);
+          continue;
+        }
+        bytes += st.size;
+        count++;
       }
       if (bytes > 300 << 20) {
         L.w('recordings dir holds ' + count + ' failed-upload wav files (' + Math.round(bytes / 1048576) + 'MB) - download or delete them before the disk fills');
@@ -993,14 +1019,50 @@ function trapAll(apps) {
   process.on('SIGINT', () => halt('SIGINT'));
   process.on('SIGTERM', () => halt('SIGTERM'));
   process.on('unhandledRejection', e => L.e('reject:', (e && e.message) || e));
+  let uncaughtTimes = [];
   process.on('uncaughtException', e => {
     L.e('uncaught:', e.message);
+    const now = Date.now();
+    uncaughtTimes = uncaughtTimes.filter(t => now - t < 60000);
+    uncaughtTimes.push(now);
+    if (uncaughtTimes.length > 20) {
+      L.e('too many uncaught exceptions in 60s - exiting so the host can restart clean');
+      process.exit(1);
+    }
   });
 }
 
 module.exports = { wavHeader, convertPcmToWav, cleanToken, tokenShape, idFrom, Queue, Hook, Session, App, resolveAccounts, resolveAccountsWithRestore, validateAccounts, loadBackupAccounts, saveBackupAccounts, makeLog, parseTokenTxt, parseConfigTxt, BACKUP_FILE, C, SETTINGS };
 
+async function selftest() {
+  const ok = (c, m) => { if (!c) throw new Error('selftest failed: ' + m); };
+  ok(cleanToken('  AAAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBB.CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC  ').length > 20, 'cleanToken');
+  ok(tokenShape('AAAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBB.CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC') === 'standard', 'tokenShape');
+  ok(idFrom('https://discord.com/channels/111111111111111111/222222222222222222', false) === '222222222222222222', 'idFrom URL');
+  ok(parseConfigTxt('GUILD=111111111111111111\nCHANNEL=222222222222222222').base.CHANNEL === '222222222222222222', 'parseConfigTxt');
+  ok(parseTokenTxt('# note\nAAAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBB.CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC').length === 1, 'parseTokenTxt');
+  await ensure(C.TMP);
+  const pcm = join(C.TMP, 'selftest.pcm');
+  const buf = Buffer.alloc(192000);
+  for (let i = 0; i < buf.length; i += 2) buf.writeInt16LE(1200, i);
+  writeFileSync(pcm, buf);
+  const files = await convertPcmToWav(pcm, join(C.TMP, 'selftest'));
+  ok(files.length === 1, 'converter segments');
+  const wav = readFileSync(files[0]);
+  ok(wav.length === 44 + 48000 && wav.toString('ascii', 0, 4) === 'RIFF' && wav.readUInt32LE(40) === 48000, 'wav shape');
+  await unlink(pcm).catch(function () {});
+  await Promise.allSettled(files.map(p => unlink(p)));
+  const q = new Queue(2);
+  let ran = 0;
+  await Promise.all([q.add(async () => { ran++; }), q.add(async () => { ran++; })]);
+  ok(ran === 2 && q.size === 0, 'queue');
+  console.log('SELFTEST OK (opus, parsers, converter, queue)');
+}
+
 if (require.main === module) {
+  if (process.argv.includes('--selftest')) {
+    selftest().then(() => process.exit(0), e => { console.error(e.message); process.exit(1); });
+  } else {
   const accounts = resolveAccountsWithRestore();
   validateAccounts(accounts);
   if (saveBackupAccounts(accounts)) L.i('CONFIG saved to local backup config-backup.json (' + accounts.length + ' account(s)) - next index.js replacement will restore it automatically');
@@ -1023,4 +1085,5 @@ if (require.main === module) {
       process.exit(1);
     }
   })();
+  }
 }
